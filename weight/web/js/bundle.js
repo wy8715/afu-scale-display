@@ -102,11 +102,29 @@ const state = {
   live: null,
   selectedId: null,
   filterUser: null,
-  scanning: false,
-  scanError: null,
-  scale: { enabled: false, connected: false, error: null, profile: null },
   connected: false,
   latency: null,
+  // 后端下发的资料包（十六进制），连接体脂秤后周期性写入 FFB1
+  profilePacket: null,
+  // 最近一次生效的用户资料（用于离线计算体成分）
+  profile: null,
+  // 其他页面正在采集体脂秤的状态
+  collectors: [],
+  // 已启用的外部上传目标：intervals / sparkyfitness
+  integrations: [],
+  // PWA 离线记录与同步状态
+  offline: {
+    storage: "opening",
+    online: null,
+    syncing: false,
+    records: [],
+    pending: 0,
+    synced: 0,
+    lastSync: null,
+    error: null,
+  },
+  // 本机 Web Bluetooth 状态：idle / connecting / connected / error / unsupported / insecure
+  ble: { supported: false, secure: false, status: "idle", device: "", error: null },
 };
 
 function liveIsFresh() {
@@ -134,11 +152,844 @@ function view() {
 
 function bodyOf(v) {
   if (v.mode === "live") return (state.live && state.live.body) || null;
-  return (v.record && v.record.body) || null;
+  // 数据库会保存测量时的估算，但未归属记录在界面上仍按原逻辑隐藏，
+  // 避免用错误成员资料展示体成分；外部应用可通过 /api/records 读取。
+  if (!v.record || !v.record.user_id) return null;
+  return v.record.body || null;
+}
+
+// 本地体脂秤协议解析与体成分估算（PWA 离线使用，不依赖后端）
+// 公式与 weight/scale_protocol.py、weight/body_composition.py 保持一致。
+
+const LOCAL_PROFILE_KEY = "afu.localProfile.v1";
+const LOCAL_DEFAULT_PROFILE = { height_cm: 173, age: 25, sex: "male" };
+const LOCAL_MIN_GRAMS = -800;
+const LOCAL_MAX_GRAMS = 250000;
+const LOCAL_SESSION_TIMEOUT_MS = 6000;
+const LOCAL_FALLBACK_IMPEDANCE = 500.0;
+
+const LOCAL_FAT_RANGES = {
+  male: [
+    [18, 39, 11.0, 17.0, 22.0],
+    [40, 59, 12.0, 18.0, 23.0],
+    [60, 200, 14.0, 20.0, 25.0],
+  ],
+  female: [
+    [18, 39, 21.0, 28.0, 35.0],
+    [40, 59, 22.0, 29.0, 36.0],
+    [60, 200, 23.0, 30.0, 37.0],
+  ],
+};
+
+function localRound(value, digits) {
+  const factor = 10 ** digits;
+  return Math.round((value + Number.EPSILON) * factor) / factor;
+}
+
+function localNormalizeProfile(raw) {
+  if (!raw || typeof raw !== "object") return { ...LOCAL_DEFAULT_PROFILE };
+  const height = Number(raw.height_cm);
+  const age = Number(raw.age);
+  const sex = String(raw.sex).toLowerCase() === "female" ? "female" : "male";
+  if (!Number.isFinite(height) || height < 100 || height > 230) {
+    return { ...LOCAL_DEFAULT_PROFILE };
+  }
+  if (!Number.isFinite(age) || age < 5 || age > 120) {
+    return { ...LOCAL_DEFAULT_PROFILE };
+  }
+  return { height_cm: Math.round(height), age: Math.round(age), sex };
+}
+
+function localReadProfile() {
+  try {
+    const raw = localStorage.getItem(LOCAL_PROFILE_KEY);
+    if (raw) return localNormalizeProfile(JSON.parse(raw));
+  } catch (error) {
+    // 无痕模式或存储被禁用时使用默认档案
+  }
+  return { ...LOCAL_DEFAULT_PROFILE };
+}
+
+function localHasCachedProfile() {
+  try {
+    return Boolean(localStorage.getItem(LOCAL_PROFILE_KEY));
+  } catch (error) {
+    return false;
+  }
+}
+
+function localSaveProfile(profile) {
+  try {
+    localStorage.setItem(
+      LOCAL_PROFILE_KEY,
+      JSON.stringify({ ...localNormalizeProfile(profile), updatedAt: Date.now() })
+    );
+  } catch (error) {
+    // 无法写入时静默；页面会提示无痕模式风险
+  }
+}
+
+function localGetIntRound(value) {
+  return Math.trunc(value * 10) % 10 >= 9 ? Math.trunc(value + 1) : Math.trunc(value);
+}
+
+function localGunit(valueKg, division) {
+  if (division === 0) {
+    return Math.floor((localGetIntRound(valueKg * 1000) + 5) / 10) / 100;
+  }
+  if (division === 1) {
+    let raw = localGetIntRound(valueKg * 1000);
+    if (raw % 10 === 9) raw += 10;
+    let scaled = Math.floor(raw / 10);
+    if (scaled % 2) scaled += 1;
+    return scaled / 100;
+  }
+  if (division === 2) {
+    const raw = Math.floor((localGetIntRound(valueKg * 1000) + 20) / 10);
+    const scaled = raw % 10 >= 5 ? Math.floor(raw / 10) * 10 + 5 : Math.floor(raw / 10) * 10;
+    return scaled / 100;
+  }
+  if (division === 3) {
+    return Math.floor((localGetIntRound(valueKg * 100) + 5) / 10) / 10;
+  }
+  if (division === 4) {
+    let raw = localGetIntRound(valueKg * 100);
+    if (raw % 10 === 9) raw += 10;
+    let scaled = Math.floor(raw / 10);
+    if (scaled % 2) scaled += 1;
+    return scaled / 10;
+  }
+  return Math.round(valueKg * 100) / 100;
+}
+
+function localDecodeWeight(encoded) {
+  const grams = encoded & 0x3ffff;
+  const division = (encoded & 0x1c0000) >> 18;
+  return { kg: localGunit(grams / 1000, division), stable: Boolean(encoded & 0x80000000), grams };
+}
+
+function localBe16(data, offset) {
+  return (data[offset] << 8) | data[offset + 1];
+}
+
+function localBe32(data, offset) {
+  return (
+    ((data[offset] << 24) |
+      (data[offset + 1] << 16) |
+      (data[offset + 2] << 8) |
+      data[offset + 3]) >>>
+    0
+  );
+}
+
+function localParseFrame(bytes) {
+  if (!bytes || bytes.length < 20 || bytes[0] !== 0xac) return null;
+  const packetType = bytes[18];
+  if (packetType === 0xd5) {
+    const decoded = localDecodeWeight(localBe32(bytes, 2));
+    return { type: "weight", ...decoded };
+  }
+  if (packetType === 0xd6) {
+    const count = bytes[2];
+    if (count <= 0 || 5 + count * 2 + 4 > bytes.length) return null;
+    const channels = [];
+    for (let index = 0; index < count; index += 1) {
+      channels.push(localBe16(bytes, 4 + index * 2));
+    }
+    const decoded = localDecodeWeight(localBe32(bytes, 5 + count * 2));
+    return { type: "impedance", mode: bytes[4 + count * 2], impedances: channels, ...decoded };
+  }
+  if (packetType === 0xd8) return { type: "ack" };
+  return null;
+}
+
+function localBuildProfilePacket(profile, deviceType = 0x29) {
+  const active = localNormalizeProfile(profile);
+  const now = Math.floor(Date.now() / 1000);
+  const packet = [0xac, deviceType & 0xff];
+  packet.push((now >>> 24) & 0xff, (now >>> 16) & 0xff, (now >>> 8) & 0xff, now & 0xff);
+  packet.push(Math.round(-new Date().getTimezoneOffset() / 15) & 0xff);
+  packet.push(0, 1, active.height_cm & 0xff, 0, 0, active.age & 0xff, active.sex === "male" ? 1 : 2, 0, 0, 0x03, 0, 0xd0);
+  packet.push(packet.slice(2, 19).reduce((sum, value) => sum + value, 0) & 0xff);
+  return Uint8Array.from(packet);
+}
+
+function localProfileFromPacketHex(hex) {
+  const clean = String(hex || "").replace(/[^0-9a-f]/gi, "");
+  if (clean.length < 40) return null;
+  const bytes = [];
+  for (let index = 0; index < 20; index += 1) {
+    bytes.push(parseInt(clean.slice(index * 2, index * 2 + 2), 16));
+  }
+  if (bytes[0] !== 0xac || bytes[18] !== 0xd0) return null;
+  const profile = localNormalizeProfile({
+    height_cm: bytes[9],
+    age: bytes[12],
+    sex: bytes[13] === 2 ? "female" : "male",
+  });
+  if (!profile.height_cm || !profile.age) return null;
+  return profile;
+}
+
+function localFatRange(isMale, age) {
+  const bands = LOCAL_FAT_RANGES[isMale ? "male" : "female"];
+  for (const band of bands) {
+    if (age >= band[0] && age <= band[1]) return [band[2], band[3], band[4]];
+  }
+  return [bands[0][2], bands[0][3], bands[0][4]];
+}
+
+function localGradeFat(value, isMale, age) {
+  const [low, mid, high] = localFatRange(isMale, age);
+  if (value < low) return "偏低";
+  if (value < mid) return "标准";
+  if (value < high) return "偏高";
+  return "过高";
+}
+
+function localBoneRange(isMale, weightKg) {
+  if (isMale) {
+    if (weightKg >= 75) return [2.0, 4.2];
+    if (weightKg >= 60) return [1.9, 4.1];
+    return [1.6, 3.9];
+  }
+  if (weightKg >= 60) return [1.8, 3.9];
+  if (weightKg >= 45) return [1.5, 3.8];
+  return [1.3, 3.6];
+}
+
+function localMuscleRange(isMale, heightCm) {
+  if (isMale) {
+    if (heightCm >= 170) return [49.4, 59.5];
+    if (heightCm >= 160) return [44.0, 52.5];
+    return [38.5, 46.6];
+  }
+  if (heightCm >= 160) return [36.5, 42.6];
+  if (heightCm >= 150) return [32.9, 37.6];
+  return [29.1, 34.8];
+}
+
+function localBand(value, low, high) {
+  if (value < low) return "偏低";
+  if (value <= high) return "标准";
+  return "偏高";
+}
+
+function localWaterGrade(value, isMale) {
+  const [low, high] = isMale ? [50.0, 65.0] : [45.0, 60.0];
+  return localBand(value, low, high);
+}
+
+function calculateLocalBody(weightKg, impedanceOhm, heightCm, age, isMale) {
+  if (!(weightKg > 0) || !(heightCm > 0) || !(age > 0)) return {};
+  const height = Number(heightCm);
+  const years = Number(age);
+  const impedance = impedanceOhm > 0 ? Number(impedanceOhm) : LOCAL_FALLBACK_IMPEDANCE;
+
+  const bmi = weightKg / (height / 100) ** 2;
+  const lbm =
+    ((height * 9.058) / 100) * (height / 100) +
+    weightKg * 0.32 +
+    12.226 -
+    impedance * 0.0068 -
+    years * 0.0542;
+
+  let fatConst;
+  let fatCoeff = 1.0;
+  if (isMale) {
+    fatConst = 0.8;
+    if (weightKg < 61) fatCoeff = 0.98;
+    if (height > 160) fatCoeff *= 1.03;
+  } else {
+    fatConst = age <= 49 ? 9.25 : 7.25;
+    if (weightKg > 60) fatCoeff = 0.96;
+    else if (weightKg < 50) fatCoeff = 1.02;
+    if (height > 160) fatCoeff *= 1.03;
+  }
+
+  let fatPct = (1.0 - ((lbm - fatConst) * fatCoeff) / weightKg) * 100.0;
+  fatPct = Math.min(60.0, Math.max(3.0, fatPct));
+
+  let waterPct = (100.0 - fatPct) * 0.7;
+  const waterCoeff = waterPct <= 50 ? 1.02 : 0.98;
+  waterPct = Math.min(75.0, Math.max(35.0, waterPct * waterCoeff));
+
+  let bone = isMale
+    ? (0.18016894 - lbm * 0.05158) * -1
+    : (0.245691014 - lbm * 0.07158) * -1;
+  bone += bone > 2.2 ? 0.1 : -0.1;
+  bone = Math.max(0.5, bone);
+
+  const fatMass = fatPct * 0.01 * weightKg;
+  const muscleMass = weightKg - fatMass - bone * 0.85;
+  const muscleRate = (muscleMass / weightKg) * 100.0;
+  const leanMass = weightKg - fatMass;
+
+  const visceral = Math.trunc(Math.min(50.0, Math.max(1.0, Math.round(bmi * 0.3 - years * 0.05 + 0.4))));
+  const subPct = fatPct * 0.71;
+  const proteinMass = leanMass * 0.238;
+  const proteinRate = (proteinMass / weightKg) * 100.0;
+  const skeletal = muscleMass * 0.558;
+  const skeletalRate = (skeletal / weightKg) * 100.0;
+  const skeletalRef = isMale ? 33.0 : 21.0;
+  const bmr = isMale
+    ? 10 * weightKg + 6.25 * height - 5 * years + 5
+    : 10 * weightKg + 6.25 * height - 5 * years - 161;
+
+  const fatGrade = localGradeFat(fatPct, isMale, age);
+  const muscleBand = localBand(muscleMass, ...localMuscleRange(isMale, height));
+  const muscleGrade = muscleBand === "偏高" ? "优秀" : muscleBand;
+  const [fatLow, fatMid] = localFatRange(isMale, age);
+  const grades = {
+    visceral_fat: visceral <= 9 ? "标准" : "高",
+    body_fat: fatGrade,
+    fat_mass: fatGrade,
+    sub_fat: localBand(subPct, fatLow * 0.71, fatMid * 0.71),
+    bone: localBand(bone, ...localBoneRange(isMale, weightKg)),
+    water: localWaterGrade(waterPct, isMale),
+    water_mass: localWaterGrade(waterPct, isMale),
+    protein: proteinRate < 16 ? "不足" : proteinRate > 20 ? "优秀" : "标准",
+    muscle: muscleGrade,
+    muscle_rate: muscleGrade,
+    skeletal_muscle: localBand(skeletal, skeletalRef * 0.9, skeletalRef * 1.1),
+    skeletal_muscle_rate: localBand(skeletal, skeletalRef * 0.9, skeletalRef * 1.1),
+  };
+
+  return {
+    bmi: localRound(bmi, 2),
+    body_fat: localRound(fatPct, 2),
+    fat_mass: localRound(fatMass, 2),
+    visceral_fat: visceral,
+    sub_fat_pct: localRound(subPct, 2),
+    sub_fat_mass: localRound(weightKg * subPct * 0.01, 2),
+    water: localRound(waterPct, 2),
+    water_mass: localRound(weightKg * waterPct * 0.01, 2),
+    protein_mass: localRound(proteinMass, 2),
+    protein_rate: localRound(proteinRate, 2),
+    bone: localRound(bone, 2),
+    bone_rate: localRound((bone / weightKg) * 100.0, 2),
+    muscle: localRound(muscleMass, 2),
+    muscle_rate: localRound(muscleRate, 2),
+    skeletal_muscle: localRound(skeletal, 2),
+    skeletal_muscle_rate: localRound(skeletalRate, 2),
+    bmr: Math.round(bmr),
+    lean_mass: localRound(leanMass, 2),
+    grades,
+  };
+}
+
+function localUuid() {
+  try {
+    if (crypto && typeof crypto.randomUUID === "function") return crypto.randomUUID();
+    if (crypto && typeof crypto.getRandomValues === "function") {
+      const bytes = crypto.getRandomValues(new Uint8Array(16));
+      bytes[6] = (bytes[6] & 0x0f) | 0x40;
+      bytes[8] = (bytes[8] & 0x3f) | 0x80;
+      const hex = Array.from(bytes, (value) => value.toString(16).padStart(2, "0")).join("");
+      return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+    }
+  } catch (error) {
+    // 回退到时间戳随机串
+  }
+  return `local-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+class LocalScaleSession {
+  constructor(options = {}) {
+    this.onLive = options.onLive || (() => {});
+    this.onComplete = options.onComplete || (() => {});
+    this.getProfile = options.getProfile || localReadProfile;
+    this.deviceType = 0x29;
+    this.session = null;
+    this.lastStable = null;
+    this.timer = null;
+    this.committedAt = 0;
+  }
+
+  handleFrame(bytes, deviceName = "") {
+    const parsed = localParseFrame(bytes);
+    if (!parsed || parsed.type === "ack") return null;
+    this.deviceType = bytes[1] & 0xff;
+    if (parsed.grams < LOCAL_MIN_GRAMS || parsed.grams > LOCAL_MAX_GRAMS) return null;
+
+    const stable = Boolean(parsed.stable);
+    const now = Date.now();
+    if (!stable && this.lastStable !== false) {
+      this._commit();
+      this.session = null;
+      this._clearTimer();
+    }
+    this.lastStable = stable;
+
+    if (stable && this.session && this.session.committed) {
+      const closeInTime = now - this.committedAt < 30000;
+      const closeInWeight = Math.abs(parsed.grams - this.session.grams) <= 1000;
+      if (closeInTime && closeInWeight) {
+        this._emitLive(parsed, this.session, deviceName);
+        return this.session;
+      }
+      this.session = null;
+    }
+
+    if (!this.session) {
+      if (!stable) {
+        this.onLive({
+          type: "weight",
+          kg: parsed.kg,
+          stable: false,
+          grams: parsed.grams,
+          session: null,
+          device: deviceName || "AFU",
+          profile: { ...this.getProfile() },
+          impedance: null,
+          impedances: [],
+          body: null,
+          ts: Date.now(),
+          local: true,
+        });
+        return null;
+      }
+      this.session = {
+        uuid: localUuid(),
+        ts: Date.now(),
+        kg: parsed.kg,
+        grams: parsed.grams,
+        stable: true,
+        impedance: null,
+        impedances: [],
+        device: deviceName || "AFU",
+        profile: { ...this.getProfile() },
+        body: null,
+        committed: false,
+      };
+    }
+
+    this.session.kg = parsed.kg;
+    this.session.grams = parsed.grams;
+    this.session.device = deviceName || this.session.device;
+
+    if (parsed.type === "impedance") {
+      const channels = parsed.impedances || [];
+      if (channels.length && channels[0] > 0) {
+        this.session.impedances = channels;
+        this.session.impedance = localRound(channels[0], 1);
+        this.session.body = calculateLocalBody(
+          this.session.kg,
+          this.session.impedance,
+          this.session.profile.height_cm,
+          this.session.profile.age,
+          this.session.profile.sex === "male"
+        );
+      }
+      this._commit();
+      this._emitLive(parsed, this.session, deviceName);
+      return this.session;
+    }
+
+    this._emitLive(parsed, this.session, deviceName);
+    if (stable) {
+      this._clearTimer();
+      this.timer = setTimeout(() => {
+        this._commit();
+        if (this.session) this._emitLive(parsed, this.session, deviceName);
+      }, LOCAL_SESSION_TIMEOUT_MS);
+    }
+    return null;
+  }
+
+  flush() {
+    this._commit();
+  }
+
+  _commit() {
+    if (!this.session || this.session.committed) return;
+    const session = this.session;
+    session.committed = true;
+    this.committedAt = Date.now();
+    this._clearTimer();
+    const record = {
+      uuid: session.uuid,
+      ts: session.ts,
+      kg: session.kg,
+      grams: session.grams,
+      stable: true,
+      impedance: session.impedance,
+      impedances: session.impedances.slice(),
+      device: session.device,
+      profile: { ...session.profile },
+      body: session.body,
+      status: "pending",
+      createdAt: Date.now(),
+      syncedAt: null,
+      serverId: null,
+      error: null,
+    };
+    try {
+      this.onComplete(record);
+    } catch (error) {
+      console.error("保存本地测量记录失败", error);
+    }
+  }
+
+  _emitLive(parsed, session, deviceName) {
+    if (!session) return;
+    this.onLive({
+      type: "weight",
+      kg: parsed.kg,
+      stable: Boolean(parsed.stable),
+      grams: parsed.grams,
+      session: session.uuid,
+      device: deviceName || session.device,
+      profile: { ...session.profile },
+      impedance: session.impedance,
+      impedances: session.impedances.slice(),
+      body: session.body,
+      ts: session.ts,
+      uuid: session.uuid,
+      local: true,
+    });
+  }
+
+  _clearTimer() {
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+  }
+}
+
+// IndexedDB：PWA 离线测量记录（与 Service Worker 静态缓存完全分开）
+// 记录形状：uuid, ts, kg, body, status(pending|synced), createdAt, syncedAt, error
+
+const LOCAL_DB_NAME = "afu-scale-pwa";
+const LOCAL_DB_VERSION = 1;
+const LOCAL_DB_STORE = "measurements";
+const LOCAL_DB_MAX_RECORDS = 500;
+
+let localDbPromise = null;
+
+function localOpenDb() {
+  if (localDbPromise) return localDbPromise;
+  localDbPromise = new Promise((resolve, reject) => {
+    if (typeof indexedDB === "undefined") {
+      reject(new Error("IndexedDB 不可用"));
+      return;
+    }
+    const request = indexedDB.open(LOCAL_DB_NAME, LOCAL_DB_VERSION);
+    request.onupgradeneeded = () => {
+      const db = request.result;
+      if (!db.objectStoreNames.contains(LOCAL_DB_STORE)) {
+        const store = db.createObjectStore(LOCAL_DB_STORE, { keyPath: "uuid" });
+        store.createIndex("status", "status", { unique: false });
+        store.createIndex("ts", "ts", { unique: false });
+      }
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error || new Error("IndexedDB 打开失败"));
+    request.onblocked = () => reject(new Error("IndexedDB 被其他页面占用"));
+  });
+  return localDbPromise;
+}
+
+async function localPutRecord(record) {
+  const db = await localOpenDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(LOCAL_DB_STORE, "readwrite");
+    const store = tx.objectStore(LOCAL_DB_STORE);
+    store.put(record);
+    const allRequest = store.getAll();
+    allRequest.onsuccess = () => {
+      const rows = allRequest.result || [];
+      if (rows.length > LOCAL_DB_MAX_RECORDS) {
+        rows
+          .sort((a, b) => Number(b.ts || 0) - Number(a.ts || 0))
+          .slice(LOCAL_DB_MAX_RECORDS)
+          .forEach((row) => store.delete(row.uuid));
+      }
+    };
+    tx.oncomplete = () => resolve(record);
+    tx.onerror = () => reject(tx.error || new Error("IndexedDB 写入失败"));
+  });
+}
+
+async function localPatchRecord(uuid, patch) {
+  const db = await localOpenDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(LOCAL_DB_STORE, "readwrite");
+    const store = tx.objectStore(LOCAL_DB_STORE);
+    const getRequest = store.get(uuid);
+    let updated = null;
+    getRequest.onsuccess = () => {
+      if (!getRequest.result) return;
+      updated = { ...getRequest.result, ...patch };
+      store.put(updated);
+    };
+    tx.oncomplete = () => resolve(updated);
+    tx.onerror = () => reject(tx.error || new Error("IndexedDB 更新失败"));
+  });
+}
+
+async function localAllRecords() {
+  const db = await localOpenDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(LOCAL_DB_STORE, "readonly");
+    const request = tx.objectStore(LOCAL_DB_STORE).getAll();
+    request.onsuccess = () => {
+      const rows = request.result || [];
+      rows.sort((a, b) => Number(b.ts || 0) - Number(a.ts || 0));
+      resolve(rows);
+    };
+    request.onerror = () => reject(request.error || new Error("IndexedDB 读取失败"));
+  });
+}
+
+async function localPendingRecords() {
+  const rows = await localAllRecords();
+  return rows
+    .filter((row) => row.status === "pending")
+    .sort((a, b) => Number(a.ts || 0) - Number(b.ts || 0));
+}
+
+// PWA 离线记录同步：IndexedDB 待同步队列 → POST /api/weight
+// Service Worker 只缓存静态资源；业务数据完全不进入 Cache Storage。
+
+
+
+
+const LOCAL_SYNC_INTERVAL_MS = 30000;
+const LOCAL_UPLOAD_TIMEOUT_MS = 8000;
+
+let localSyncHooks = { onUpdate: () => {}, onToast: () => {} };
+let localSyncTimer = null;
+let localCheckTimer = null;
+let localSyncInFlight = new Set();
+
+function localSetSyncHooks(hooks = {}) {
+  localSyncHooks = {
+    onUpdate: hooks.onUpdate || (() => {}),
+    onToast: hooks.onToast || (() => {}),
+  };
+}
+
+function localToast(level, text) {
+  try {
+    localSyncHooks.onToast(level, text);
+  } catch (error) {
+    console.warn(error);
+  }
+}
+
+async function localRefreshRecords() {
+  try {
+    const rows = await localAllRecords();
+    state.offline.records = rows;
+    state.offline.pending = rows.filter((row) => row.status === "pending").length;
+    state.offline.synced = rows.filter((row) => row.status === "synced").length;
+    state.offline.storage = "ok";
+    state.offline.error = null;
+  } catch (error) {
+    state.offline.storage = "unavailable";
+    state.offline.error = error.message || "本地数据库不可用";
+  }
+  localSyncHooks.onUpdate();
+}
+
+async function localUploadRecord(record, { silent = false } = {}) {
+  if (!record || !record.uuid || localSyncInFlight.has(record.uuid)) {
+    return { ok: false, skipped: true };
+  }
+  localSyncInFlight.add(record.uuid);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), LOCAL_UPLOAD_TIMEOUT_MS);
+  try {
+    const payload = {
+      uuid: record.uuid,
+      ts: record.ts,
+      kg: record.kg,
+      grams: record.grams,
+      stable: true,
+      impedance: record.impedance,
+      impedances: record.impedances || [],
+      device: record.device || "AFU",
+      profile: record.profile || null,
+      body: record.body || null,
+      user_id: record.user_id || null,
+      user_name: record.user_name || null,
+    };
+    const response = await fetch("/api/weight", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !data.ok) {
+      throw new Error(data.error || `HTTP ${response.status}`);
+    }
+    try {
+      await localPatchRecord(record.uuid, {
+        status: "synced",
+        syncedAt: Date.now(),
+        serverId: (data.record && data.record.id) || record.uuid,
+        error: null,
+      });
+    } catch (patchError) {
+      // IndexedDB 不可用时服务端已经保存成功，不把这次上传判为失败
+    }
+    return { ok: true, duplicate: Boolean(data.duplicate) };
+  } catch (error) {
+    const message = error.name === "AbortError" ? "上传超时" : error.message || "上传失败";
+    try {
+      await localPatchRecord(record.uuid, { error: message });
+    } catch (patchError) {
+      // IndexedDB 不可用时忽略
+    }
+    if (!silent) console.warn("离线记录上传失败", message);
+    return { ok: false, error: message };
+  } finally {
+    clearTimeout(timer);
+    localSyncInFlight.delete(record.uuid);
+  }
+}
+
+async function localQueueMeasurement(record) {
+  if (!record) return;
+  let stored = true;
+  try {
+    await localPutRecord({ ...record, status: "pending", error: null });
+  } catch (error) {
+    stored = false;
+    state.offline.storage = "unavailable";
+    state.offline.error = error.message || "IndexedDB 不可用";
+    localToast("warn", "本地存储不可用，正在尝试直接上传");
+  }
+  await localRefreshRecords();
+  const result = await localUploadRecord(record);
+  await localRefreshRecords();
+  if (!result.ok && !result.skipped) {
+    localToast("warn", stored ? "已保存到本机，等待联网同步" : "记录未能保存，请检查浏览器存储权限");
+  }
+}
+
+async function localSyncPending({ manual = false } = {}) {
+  if (state.offline.syncing) return;
+  if (state.offline.storage !== "ok") {
+    if (manual) localToast("warn", "本地数据库不可用，无法同步离线记录");
+    return;
+  }
+  let pending = [];
+  try {
+    pending = await localPendingRecords();
+  } catch (error) {
+    if (manual) localToast("err", "读取离线记录失败");
+    return;
+  }
+  if (!pending.length) {
+    if (manual) localToast("info", "没有待同步记录");
+    return;
+  }
+  state.offline.syncing = true;
+  localSyncHooks.onUpdate();
+  let success = 0;
+  let failed = 0;
+  for (const record of pending) {
+    const result = await localUploadRecord(record, { silent: !manual });
+    if (result.ok) success += 1;
+    else if (!result.skipped) failed += 1;
+  }
+  state.offline.syncing = false;
+  state.offline.lastSync = Date.now();
+  await localRefreshRecords();
+  if (success > 0) {
+    localToast(failed ? "warn" : "ok", failed ? `已同步 ${success} 条，${failed} 条待重试` : `已同步 ${success} 条离线记录`);
+  } else if (failed > 0 && manual) {
+    localToast("err", `${failed} 条记录仍待同步`);
+  }
+}
+
+async function localCheckBackend() {
+  const previous = state.offline.online;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  let online = false;
+  try {
+    const response = await fetch("/api/status", {
+      cache: "no-store",
+      signal: controller.signal,
+    });
+    online = response.ok;
+  } catch (error) {
+    online = false;
+  } finally {
+    clearTimeout(timer);
+  }
+  state.offline.online = online;
+  if (previous === true && !online) {
+    localToast("warn", "后端不可达，新测量会先保存在本机");
+  } else if (previous === false && online) {
+    localToast("ok", "后端连接已恢复");
+  }
+  localSyncHooks.onUpdate();
+  if (online && state.offline.pending > 0 && !state.offline.syncing) {
+    await localSyncPending({ manual: false });
+  }
+}
+
+function localInitSync(hooks = {}) {
+  localSetSyncHooks(hooks);
+  localOpenDb()
+    .then(() => {
+      state.offline.storage = "ok";
+      state.offline.error = null;
+    })
+    .catch((error) => {
+      state.offline.storage = "unavailable";
+      state.offline.error = error.message || "IndexedDB 不可用";
+      localToast("warn", "浏览器本地数据库不可用，离线记录可能无法保存");
+    })
+    .finally(async () => {
+      if (navigator.storage && typeof navigator.storage.persist === "function") {
+        navigator.storage.persist().catch(() => {});
+      }
+      await localRefreshRecords();
+      await localCheckBackend();
+    });
+
+  if (localCheckTimer) clearInterval(localCheckTimer);
+  localCheckTimer = setInterval(() => {
+    localCheckBackend().catch(() => {});
+  }, LOCAL_SYNC_INTERVAL_MS);
+
+  if (localSyncTimer) clearInterval(localSyncTimer);
+  localSyncTimer = setInterval(() => {
+    if (state.offline.pending > 0 && state.offline.online && !state.offline.syncing) {
+      localSyncPending({ manual: false }).catch(() => {});
+    }
+  }, LOCAL_SYNC_INTERVAL_MS);
+
+  window.addEventListener("online", () => {
+    state.offline.online = true;
+    localCheckBackend().catch(() => {});
+  });
+  window.addEventListener("offline", () => {
+    state.offline.online = false;
+    localSyncHooks.onUpdate();
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      localCheckBackend().catch(() => {});
+    }
+  });
 }
 
 
 
+
+
+const UPLOAD_TARGETS = [
+  { key: "intervals", label: "ICU", name: "Intervals.icu", title: "上传到 Intervals.icu" },
+  { key: "sparkyfitness", label: "Sparky", name: "SparkyFitness", title: "上传到 SparkyFitness" },
+];
 
 const METRICS = [
   { key: "bmi", label: "BMI", unit: "", d: 2, band: "bmi" },
@@ -485,6 +1336,20 @@ function drawRecords(el, actions) {
 
     ops.appendChild(assign);
     ops.appendChild(remove);
+
+    const enabledTargets = new Set(Array.isArray(state.integrations) ? state.integrations : []);
+    for (const target of UPLOAD_TARGETS) {
+      if (!enabledTargets.has(target.key)) continue;
+      const button = document.createElement("button");
+      button.className = "record-action is-upload";
+      button.type = "button";
+      button.textContent = target.label;
+      button.title = target.title;
+      button.addEventListener("click", () =>
+        actions.uploadRecordTo(rec, target.key, target.name, button)
+      );
+      ops.appendChild(button);
+    }
     row.appendChild(main);
     row.appendChild(ops);
     el.appendChild(row);
@@ -648,8 +1513,37 @@ function drawStatus(el) {
     el.wsText.textContent = "连接中";
   }
 
-  el.scalePill.className = state.scale.connected ? "pill pill-ok" : "pill pill-err";
-  el.scaleText.textContent = state.scale.connected ? "秤已连接" : "秤离线";
+  const ble = state.ble;
+  const collecting = state.collectors.length > 0;
+  let cls = "pill pill-idle";
+  let text = "连接体脂秤";
+  let title = "连接阿福体脂秤";
+  if (ble.status === "connected") {
+    cls = "pill pill-ok";
+    text = "秤已连接";
+    title = `${ble.device || "体脂秤"} · 点击断开`;
+  } else if (ble.status === "connecting") {
+    cls = "pill pill-live";
+    text = "连接中…";
+    title = "正在连接体脂秤";
+  } else if (ble.status === "error") {
+    cls = "pill pill-err";
+    text = "连接失败";
+    title = ble.error || "蓝牙连接失败，点击重试";
+  } else if (ble.status === "insecure" || !ble.secure) {
+    text = "需 HTTPS";
+    title = "请通过 HTTPS 地址打开页面后再连接体脂秤";
+  } else if (ble.status === "unsupported" || !ble.supported) {
+    text = "蓝牙不可用";
+    title = "当前浏览器不支持 Web Bluetooth，请使用 Chrome / Edge";
+  } else if (collecting) {
+    cls = "pill pill-live";
+    text = "秤采集中";
+    title = "其他页面正在采集，点击可在本机连接";
+  }
+  el.scalePill.className = cls;
+  el.scaleText.textContent = text;
+  el.scalePill.title = title;
 }
 
 function renderAll(el, actions) {
@@ -658,8 +1552,54 @@ function renderAll(el, actions) {
   drawMembers(document.getElementById("memberList"), actions);
   drawTrends();
   drawRecords(document.getElementById("recordList"), actions);
+  drawOffline(el);
   drawStatus(el);
 }
+
+function drawOffline(el) {
+  if (!el || !el.offlineStatus || !el.offlineList || !el.offlineSync) return;
+  const info = state.offline;
+  if (info.storage === "unavailable") {
+    el.offlineStatus.textContent = "本地数据库不可用，离线记录无法持久保存";
+    el.offlineSync.disabled = true;
+    el.offlineList.innerHTML =
+      '<p class="offline-empty">无痕 / 隐私模式或浏览器存储权限受限。请使用普通窗口，并允许本站存储数据。</p>';
+    return;
+  }
+  const onlineText =
+    info.online === null ? "检测中" : info.online ? "后端在线" : "后端离线";
+  const profileText =
+    state.profile || localHasCachedProfile() ? "" : " · 离线档案为默认值";
+  el.offlineStatus.textContent = `待同步 ${info.pending} · 已同步 ${info.synced} · ${onlineText}${profileText}`;
+  el.offlineSync.disabled = info.syncing || info.pending === 0;
+  el.offlineSync.textContent = info.syncing ? "同步中…" : "立即同步";
+
+  const rows = [...info.records].sort((a, b) => {
+    if (a.status !== b.status) return a.status === "pending" ? -1 : 1;
+    return Number(b.ts || 0) - Number(a.ts || 0);
+  });
+  el.offlineList.innerHTML =
+    rows
+      .slice(0, 50)
+      .map((row) => {
+        const synced = row.status === "synced";
+        const body = row.body || {};
+        const fat = Number.isFinite(Number(body.body_fat))
+          ? ` · 体脂 ${Number(body.body_fat).toFixed(1)}%`
+          : "";
+        const error =
+          !synced && row.error
+            ? `<small class="offline-error">${esc(row.error)}</small>`
+            : "";
+        return `<div class="offline-row">
+          <div class="offline-main"><b>${Number(row.kg || 0).toFixed(2)} kg</b>
+            <span>${esc(fmtStamp(row.ts))}${fat}</span>${error}</div>
+          <i class="offline-badge ${synced ? "is-synced" : "is-pending"}">${synced ? "已同步" : "待同步"}</i>
+        </div>`;
+      })
+      .join("") || '<p class="offline-empty">暂无离线记录</p>';
+}
+
 
 
 
@@ -669,11 +1609,13 @@ let ws = null;
 let retry = 0;
 let pingTimer = null;
 let lastNotice = { text: "", at: 0 };
+let recordsPrimed = false;
+const knownRecordIds = new Set();
 
-function send(payload) {
+function send(payload, silent = false) {
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(payload));
-  } else {
+  } else if (!silent) {
     toast("err", "实时通道未连接，正在重连…");
   }
 }
@@ -685,8 +1627,8 @@ function connect(onMessage, onToast) {
     state.connected = true;
     retry = 0;
     clearInterval(pingTimer);
-    pingTimer = setInterval(() => send({ type: "ping" }), PING_EVERY_MS);
-    send({ type: "ping" });
+    pingTimer = setInterval(() => send({ type: "ping" }, true), PING_EVERY_MS);
+    send({ type: "ping" }, true);
   });
   ws.addEventListener("message", (e) => {
     let data;
@@ -716,17 +1658,29 @@ function connect(onMessage, onToast) {
 function handleMessage(data, onToast) {
   if (!data || !data.type) return;
   switch (data.type) {
-    case "devices": {
-      state.scanning = !!data.scanning;
-      state.scanError = data.error || null;
-      if (data.scale) state.scale = data.scale;
+    case "hello": {
       if (data.weight && !state.live) state.live = data.weight;
+      state.collectors = Array.isArray(data.collectors)
+        ? data.collectors
+        : state.collectors;
+      state.integrations = Array.isArray(data.integrations)
+        ? data.integrations
+        : state.integrations;
       break;
     }
-    case "status": {
-      state.scanning = !!data.scanning;
-      state.scanError = data.error || null;
-      if (data.error) notify(data.error, "err", onToast);
+    case "ble_state": {
+      state.collectors = Array.isArray(data.collectors) ? data.collectors : [];
+      break;
+    }
+    case "profile_packet": {
+      if (data.hex) {
+        state.profilePacket = data.hex;
+        const profile = localProfileFromPacketHex(data.hex);
+        if (profile) {
+          state.profile = profile;
+          localSaveProfile(profile);
+        }
+      }
       break;
     }
     case "weight": {
@@ -737,6 +1691,7 @@ function handleMessage(data, onToast) {
     case "weight_state": {
       state.users = Array.isArray(data.users) ? data.users : state.users;
       state.records = Array.isArray(data.records) ? data.records : state.records;
+      noteNewRecords(state.records, onToast);
       state.suggestion = data.suggestion || null;
       if (state.selectedId && !recordById(state.selectedId)) state.selectedId = null;
       break;
@@ -749,6 +1704,20 @@ function handleMessage(data, onToast) {
       state.latency = Math.max(0, Date.now() - Number(data.ts));
       break;
     }
+  }
+}
+
+function noteNewRecords(records, onToast) {
+  if (!recordsPrimed) {
+    records.forEach((item) => knownRecordIds.add(item.id));
+    recordsPrimed = true;
+    return;
+  }
+  const fresh = records.filter((item) => !knownRecordIds.has(item.id));
+  records.forEach((item) => knownRecordIds.add(item.id));
+  if (fresh.length) {
+    const top = fresh[0];
+    notify("ok", `已保存 ${Number(top.kg).toFixed(2)} kg`, onToast);
   }
 }
 
@@ -772,6 +1741,243 @@ function toast(level, text, container) {
   while (container.children.length > 4) container.firstChild.remove();
 }
 
+
+// Web Bluetooth 采集：手动连接阿福体脂秤，在浏览器本地解析帧并计算体成分。
+// 测量结果先写入 IndexedDB，联网时再同步到后端；后端离线也能正常称重。
+//
+// 浏览器安全模型要求 Web Bluetooth 必须由用户手势发起，因此本模块只做手动连接：
+// 点击「连接体脂秤」→ 选择 AFU* 设备 → 订阅 FFB2 通知。
+// 断线后顶部会提示，点击即可重新连接；不保存设备、不自动重试，避免复杂状态出错。
+//
+// 兼容性：Chrome / Edge（Windows、Android）；Safari 不支持，
+// iOS 需使用 Bluefy 等浏览器。Web Bluetooth 要求 HTTPS 或 localhost。
+
+
+
+
+
+const SERVICE_UUID = 0xffb0;
+const WRITE_UUID = 0xffb1;
+const NOTIFY_UUID = 0xffb2;
+const PROFILE_INTERVAL_MS = 15_000;
+
+let device = null;
+let notifyChar = null;
+let writeChar = null;
+let profileTimer = null;
+let connecting = false;
+let bleToast = () => {};
+let bleRefresh = () => {};
+let bleMeasurement = () => {};
+let localSession = null;
+
+function createLocalSession() {
+  return new LocalScaleSession({
+    onLive: (event) => {
+      state.live = event;
+      bleRefresh();
+    },
+    onComplete: (record) => {
+      try {
+        bleMeasurement(record);
+      } catch (error) {
+        console.error("处理本地测量记录失败", error);
+      }
+    },
+    getProfile: () => state.profile || localReadProfile(),
+  });
+}
+
+function initBle(options = {}) {
+  bleToast = options.onToast || (() => {});
+  bleRefresh = options.onUpdate || (() => {});
+  bleMeasurement = options.onMeasurement || (() => {});
+  localSession = createLocalSession();
+  state.ble.supported =
+    typeof navigator !== "undefined" && !!navigator.bluetooth;
+  state.ble.secure =
+    typeof window !== "undefined" && !!window.isSecureContext;
+  if (!state.ble.secure) state.ble.status = "insecure";
+  else if (!state.ble.supported) state.ble.status = "unsupported";
+  else state.ble.status = "idle";
+}
+
+function describeError(error) {
+  const name = error && error.name;
+  if (name === "SecurityError") {
+    return "Web Bluetooth 需要 HTTPS 安全上下文，请改用 HTTPS 地址打开。";
+  }
+  if (name === "NotSupportedError") {
+    return "当前浏览器不支持 Web Bluetooth，请使用 Chrome 或 Edge。";
+  }
+  if (name === "NetworkError") {
+    return "暂时连不上体脂秤，请踩一下秤唤醒，或确认未被其他设备占用。";
+  }
+  if (name === "NotFoundError") {
+    return "未找到体脂秤，请确认秤已唤醒并在附近。";
+  }
+  return `蓝牙连接失败：${(error && (error.message || name)) || error}`;
+}
+
+function handleFrame(event) {
+  const value = event.target.value;
+  if (!value || !localSession) return;
+  const bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  localSession.handleFrame(bytes, state.ble.device || "AFU");
+}
+
+async function writeProfile() {
+  if (!writeChar || state.ble.status !== "connected") return;
+  const bytes = localBuildProfilePacket(
+    state.profile || localReadProfile(),
+    localSession ? localSession.deviceType : 0x29
+  );
+  if (!bytes.length) return;
+  try {
+    if (writeChar.properties && writeChar.properties.writeWithoutResponse) {
+      await writeChar.writeValueWithoutResponse(bytes);
+    } else {
+      await writeChar.writeValue(bytes);
+    }
+  } catch {
+    // 资料包会周期性重发，单次失败可忽略
+  }
+}
+
+function stopProfileLoop() {
+  clearInterval(profileTimer);
+  profileTimer = null;
+  writeChar = null;
+  if (notifyChar) {
+    try {
+      notifyChar.removeEventListener("characteristicvaluechanged", handleFrame);
+    } catch {
+      // 忽略
+    }
+  }
+  notifyChar = null;
+}
+
+function forgetDevice() {
+  const old = device;
+  device = null;
+  if (old) {
+    try {
+      old.removeEventListener("gattserverdisconnected", handleDisconnect);
+    } catch {
+      // 忽略
+    }
+    try {
+      if (old.gatt && old.gatt.connected) old.gatt.disconnect();
+    } catch {
+      // 忽略
+    }
+  }
+}
+
+function handleDisconnect() {
+  stopProfileLoop();
+  if (localSession) localSession.flush();
+  localSession = createLocalSession();
+  device = null;
+  state.ble.status = "idle";
+  state.ble.device = "";
+  send({ type: "ble_state", connected: false }, true);
+  bleToast("warn", "体脂秤已断开，点击顶部状态可重新连接");
+  bleRefresh();
+}
+
+async function connectScale() {
+  if (connecting || state.ble.status === "connected") return;
+  if (!state.ble.secure) {
+    state.ble.status = "insecure";
+    bleToast(
+      "err",
+      "Web Bluetooth 需要安全上下文：请通过 HTTPS 地址或 localhost 打开页面。"
+    );
+    bleRefresh();
+    return;
+  }
+  if (!state.ble.supported) {
+    state.ble.status = "unsupported";
+    bleToast(
+      "err",
+      "当前浏览器不支持 Web Bluetooth。请使用 Android / Windows 上的 Chrome 或 Edge；iOS Safari 不支持，可改用 Bluefy。"
+    );
+    bleRefresh();
+    return;
+  }
+
+  connecting = true;
+  state.ble.status = "connecting";
+  state.ble.error = null;
+  bleRefresh();
+  try {
+    device = await navigator.bluetooth.requestDevice({
+      filters: [{ namePrefix: "AFU" }],
+      optionalServices: [SERVICE_UUID],
+    });
+    device.addEventListener("gattserverdisconnected", handleDisconnect);
+
+    const server = await device.gatt.connect();
+    const service = await server.getPrimaryService(SERVICE_UUID);
+    const nextNotify = await service.getCharacteristic(NOTIFY_UUID);
+    const nextWrite = await service.getCharacteristic(WRITE_UUID);
+    notifyChar = nextNotify;
+    writeChar = nextWrite;
+    notifyChar.addEventListener("characteristicvaluechanged", handleFrame);
+    await notifyChar.startNotifications();
+
+    state.ble.status = "connected";
+    state.ble.device = device.name || "AFU 体脂秤";
+    state.ble.error = null;
+    localSession = createLocalSession();
+    send(
+      {
+        type: "ble_state",
+        connected: true,
+        device: state.ble.device,
+      },
+      true
+    );
+    send({ type: "get_profile_packet" }, true);
+    await writeProfile();
+    clearInterval(profileTimer);
+    profileTimer = setInterval(writeProfile, PROFILE_INTERVAL_MS);
+    bleToast("ok", `已连接 ${state.ble.device}，请光脚上秤`);
+  } catch (error) {
+    if (error && error.name === "NotFoundError") {
+      state.ble.status = "idle";
+    } else {
+      state.ble.status = "error";
+      state.ble.error = describeError(error);
+      bleToast("err", state.ble.error);
+    }
+    stopProfileLoop();
+    forgetDevice();
+  } finally {
+    connecting = false;
+    bleRefresh();
+  }
+}
+
+function disconnectScale() {
+  stopProfileLoop();
+  if (localSession) localSession.flush();
+  localSession = createLocalSession();
+  forgetDevice();
+  state.ble.status = "idle";
+  state.ble.device = "";
+  state.ble.error = null;
+  send({ type: "ble_state", connected: false }, true);
+  bleRefresh();
+  bleToast("info", "已断开体脂秤");
+}
+
+function toggleScale() {
+  if (state.ble.status === "connected") disconnectScale();
+  else connectScale();
+}
 
 
 
@@ -1156,17 +2362,22 @@ function stopThreeEffects() {
 
 
 
+
+
 const $ = (id) => document.getElementById(id);
 
 let el;
+let installPrompt = null;
 
 function initElements() {
   el = {
     clockTime: $("clockTime"), clockDate: $("clockDate"),
     wsPill: $("wsPill"), wsText: $("wsText"), scalePill: $("scalePill"), scaleText: $("scaleText"),
+    installBtn: $("installBtn"),
     weightValue: $("weightValue"), weightTime: $("weightTime"),
     memberList: $("memberList"), recordList: $("recordList"), addUserBtn: $("addUserBtn"),
     metricsDrawer: $("metricsDrawer"), drawerToggle: $("drawerToggle"), themeToggle: $("themeToggle"),
+    offlineStatus: $("offlineStatus"), offlineList: $("offlineList"), offlineSync: $("offlineSync"),
     modalLayer: $("modalLayer"), modalTitle: $("modalTitle"), modalBody: $("modalBody"),
     modalFoot: $("modalFoot"), modalClose: $("modalClose"), toasts: $("toasts"),
   };
@@ -1188,6 +2399,34 @@ const actions = {
   },
   deleteRecord(record) {
     openDeleteRecord(record, openModal, closeModal, el.modalLayer, el.modalTitle, el.modalBody, el.modalFoot);
+  },
+  async uploadRecordTo(record, target, label, button) {
+    if (button) {
+      button.disabled = true;
+      button.dataset.label = button.textContent;
+      button.textContent = "…";
+    }
+    try {
+      const response = await fetch(`/api/records/${encodeURIComponent(record.id)}/push`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ targets: [target] }),
+      });
+      const data = await response.json().catch(() => ({}));
+      const result = (data.results || {})[target];
+      if (result && result.ok) {
+        toastFn("ok", `已上传到 ${label}`);
+      } else {
+        toastFn("err", `${label} 上传失败：${(result && result.message) || data.error || `HTTP ${response.status}`}`);
+      }
+    } catch (error) {
+      toastFn("err", `${label} 上传请求失败`);
+    } finally {
+      if (button) {
+        button.disabled = false;
+        button.textContent = button.dataset.label || label;
+      }
+    }
   },
   deleteUser(user) {
     openDeleteUser(user, openModal, closeModal, el.modalLayer, el.modalTitle, el.modalBody, el.modalFoot);
@@ -1237,6 +2476,53 @@ function onMessage(data) {
 document.addEventListener("DOMContentLoaded", () => {
   initElements();
   applyTheme(document.documentElement.dataset.theme || "light");
+
+  initBle({
+    onToast: toastFn,
+    onUpdate: () => renderAll(el, actions),
+    onMeasurement: (record) => {
+      localQueueMeasurement(record).catch((error) => console.warn(error));
+    },
+  });
+  el.scalePill.addEventListener("click", () => toggleScale());
+  el.offlineSync.addEventListener("click", () => {
+    localSyncPending({ manual: true }).catch((error) => console.warn(error));
+  });
+
+  localInitSync({
+    onUpdate: () => renderAll(el, actions),
+    onToast: toastFn,
+  });
+
+  window.addEventListener("beforeinstallprompt", (event) => {
+    event.preventDefault();
+    installPrompt = event;
+    el.installBtn.hidden = false;
+  });
+  window.addEventListener("appinstalled", () => {
+    installPrompt = null;
+    el.installBtn.hidden = true;
+    toastFn("ok", "已安装到桌面");
+  });
+  el.installBtn.addEventListener("click", async () => {
+    if (!installPrompt) return;
+    installPrompt.prompt();
+    try {
+      await installPrompt.userChoice;
+    } catch (error) {
+      // 用户取消或浏览器不支持时忽略
+    }
+    installPrompt = null;
+    el.installBtn.hidden = true;
+  });
+
+  if ("serviceWorker" in navigator) {
+    window.addEventListener("load", () => {
+      navigator.serviceWorker.register("/sw.js").catch((error) => {
+        console.warn("Service Worker 注册失败", error);
+      });
+    });
+  }
 
   el.themeToggle.addEventListener("click", () => {
     applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark", true);

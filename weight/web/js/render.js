@@ -1,5 +1,11 @@
 import { state, view, bodyOf } from "./state.js";
 import { esc, num, fmtWeight, fmtMoment, fmtStamp, fmtDay, colorVars } from "./utils.js";
+import { localHasCachedProfile } from "./local-scale.js";
+
+const UPLOAD_TARGETS = [
+  { key: "intervals", label: "ICU", name: "Intervals.icu", title: "上传到 Intervals.icu" },
+  { key: "sparkyfitness", label: "Sparky", name: "SparkyFitness", title: "上传到 SparkyFitness" },
+];
 
 const METRICS = [
   { key: "bmi", label: "BMI", unit: "", d: 2, band: "bmi" },
@@ -346,6 +352,20 @@ export function drawRecords(el, actions) {
 
     ops.appendChild(assign);
     ops.appendChild(remove);
+
+    const enabledTargets = new Set(Array.isArray(state.integrations) ? state.integrations : []);
+    for (const target of UPLOAD_TARGETS) {
+      if (!enabledTargets.has(target.key)) continue;
+      const button = document.createElement("button");
+      button.className = "record-action is-upload";
+      button.type = "button";
+      button.textContent = target.label;
+      button.title = target.title;
+      button.addEventListener("click", () =>
+        actions.uploadRecordTo(rec, target.key, target.name, button)
+      );
+      ops.appendChild(button);
+    }
     row.appendChild(main);
     row.appendChild(ops);
     el.appendChild(row);
@@ -509,8 +529,37 @@ export function drawStatus(el) {
     el.wsText.textContent = "连接中";
   }
 
-  el.scalePill.className = state.scale.connected ? "pill pill-ok" : "pill pill-err";
-  el.scaleText.textContent = state.scale.connected ? "秤已连接" : "秤离线";
+  const ble = state.ble;
+  const collecting = state.collectors.length > 0;
+  let cls = "pill pill-idle";
+  let text = "连接体脂秤";
+  let title = "连接阿福体脂秤";
+  if (ble.status === "connected") {
+    cls = "pill pill-ok";
+    text = "秤已连接";
+    title = `${ble.device || "体脂秤"} · 点击断开`;
+  } else if (ble.status === "connecting") {
+    cls = "pill pill-live";
+    text = "连接中…";
+    title = "正在连接体脂秤";
+  } else if (ble.status === "error") {
+    cls = "pill pill-err";
+    text = "连接失败";
+    title = ble.error || "蓝牙连接失败，点击重试";
+  } else if (ble.status === "insecure" || !ble.secure) {
+    text = "需 HTTPS";
+    title = "请通过 HTTPS 地址打开页面后再连接体脂秤";
+  } else if (ble.status === "unsupported" || !ble.supported) {
+    text = "蓝牙不可用";
+    title = "当前浏览器不支持 Web Bluetooth，请使用 Chrome / Edge";
+  } else if (collecting) {
+    cls = "pill pill-live";
+    text = "秤采集中";
+    title = "其他页面正在采集，点击可在本机连接";
+  }
+  el.scalePill.className = cls;
+  el.scaleText.textContent = text;
+  el.scalePill.title = title;
 }
 
 export function renderAll(el, actions) {
@@ -519,5 +568,50 @@ export function renderAll(el, actions) {
   drawMembers(document.getElementById("memberList"), actions);
   drawTrends();
   drawRecords(document.getElementById("recordList"), actions);
+  drawOffline(el);
   drawStatus(el);
+}
+
+function drawOffline(el) {
+  if (!el || !el.offlineStatus || !el.offlineList || !el.offlineSync) return;
+  const info = state.offline;
+  if (info.storage === "unavailable") {
+    el.offlineStatus.textContent = "本地数据库不可用，离线记录无法持久保存";
+    el.offlineSync.disabled = true;
+    el.offlineList.innerHTML =
+      '<p class="offline-empty">无痕 / 隐私模式或浏览器存储权限受限。请使用普通窗口，并允许本站存储数据。</p>';
+    return;
+  }
+  const onlineText =
+    info.online === null ? "检测中" : info.online ? "后端在线" : "后端离线";
+  const profileText =
+    state.profile || localHasCachedProfile() ? "" : " · 离线档案为默认值";
+  el.offlineStatus.textContent = `待同步 ${info.pending} · 已同步 ${info.synced} · ${onlineText}${profileText}`;
+  el.offlineSync.disabled = info.syncing || info.pending === 0;
+  el.offlineSync.textContent = info.syncing ? "同步中…" : "立即同步";
+
+  const rows = [...info.records].sort((a, b) => {
+    if (a.status !== b.status) return a.status === "pending" ? -1 : 1;
+    return Number(b.ts || 0) - Number(a.ts || 0);
+  });
+  el.offlineList.innerHTML =
+    rows
+      .slice(0, 50)
+      .map((row) => {
+        const synced = row.status === "synced";
+        const body = row.body || {};
+        const fat = Number.isFinite(Number(body.body_fat))
+          ? ` · 体脂 ${Number(body.body_fat).toFixed(1)}%`
+          : "";
+        const error =
+          !synced && row.error
+            ? `<small class="offline-error">${esc(row.error)}</small>`
+            : "";
+        return `<div class="offline-row">
+          <div class="offline-main"><b>${Number(row.kg || 0).toFixed(2)} kg</b>
+            <span>${esc(fmtStamp(row.ts))}${fat}</span>${error}</div>
+          <i class="offline-badge ${synced ? "is-synced" : "is-pending"}">${synced ? "已同步" : "待同步"}</i>
+        </div>`;
+      })
+      .join("") || '<p class="offline-empty">暂无离线记录</p>';
 }

@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""蚂蚁阿福体重秤（AFU-WL-TZ-A1）BLE 读取模块。
+"""蚂蚁阿福体脂秤（AFU-WL-TZ-A1）帧协议（纯字节处理）。
+
+蓝牙连接与扫描由浏览器 Web Bluetooth 完成，本模块只负责：
+
+1. 构造下发给秤的「时间 + 用户资料」包（0xD0），使能阻抗测量；
+2. 解析 FFB2 通知帧（0xD5 体重 / 0xD6 阻抗 / 0xD8 资料应答）；
+3. 维护称重会话，并用体重 + 阻抗本地估算身体成分。
 
 该秤使用私有服务 0xFFB0（FFB1 写入 / FFB2 通知），无需配对与认证。
 实测帧格式（20 字节，包头 0xAC，包类型在 data[18]）：
@@ -12,24 +18,20 @@
 体重编码为 32 位大端，低 18 位是克数，bit31 是稳定标志，
 bit18-20 是刻度精度（division）。
 
-秤默认只称体重、不做阻抗测量。向 FFB1 下发「时间 + 用户资料」包
-（包类型 0xD0，功能位 0x03）后，秤才会在称重结束时测量阻抗并发出
-0xD6 阻抗包；随后由 body_composition 用体重与阻抗本地估算身体成分。
+秤默认只称体重、不做阻抗测量。向 FFB1 下发资料包后，秤才会在称重结束时
+测量阻抗并发出 0xD6 阻抗包；随后由 body_composition 用体重与阻抗估算身体成分。
 """
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import time
 from collections.abc import Callable
 from typing import Any
 
-from bleak import BleakClient
-
 from .body_composition import calculate
 
-# 体重秤私有服务：写入特征 / 通知特征
+# 体重秤私有服务：写入特征 / 通知特征（供前端 Web Bluetooth 使用）
 FFB1_UUID = "0000ffb1-0000-1000-8000-00805f9b34fb"
 FFB2_UUID = "0000ffb2-0000-1000-8000-00805f9b34fb"
 
@@ -43,10 +45,6 @@ DEFAULT_DEVICE_TYPE = 0x29
 # 合理的克数范围：允许轻微负漂移，上限 250kg
 MIN_GRAMS = -800
 MAX_GRAMS = 250000
-# 候选项的有效期（秒）
-CANDIDATE_TTL = 60.0
-# 资料包重发间隔（秒），确保秤不会在唤醒后丢失资料
-PROFILE_RESEND_SECONDS = 15.0
 
 
 def _get_int_round(value: float) -> int:
@@ -168,75 +166,44 @@ def parse_frame(raw: bytes) -> dict[str, Any] | None:
     return None
 
 
-class ScaleReader:
-    """连接体重秤并把重量 / 体成分事件交给回调。
+class ScaleProtocol:
+    """解析体重秤帧并把测量事件交给回调。
 
-    体重秤平时休眠、停止广播，因此设备由上层扫描回调通过
-    :meth:`note_device` 报进来；本类只负责选择候选、连接、下发资料与解析。
+    与具体蓝牙实现解耦：上层把浏览器转发的原始帧交给 :meth:`handle_frame`，
+    本类负责会话计数、阻抗判读与体成分估算。
     """
 
     def __init__(
         self,
         on_event: Callable[[dict[str, Any]], None],
-        name_prefix: str = "AFU",
         height_cm: int = 173,
         age: int = 25,
         is_male: bool = True,
+        device_type: int = DEFAULT_DEVICE_TYPE,
     ) -> None:
-        """初始化读取器。
+        """初始化协议解析器。
 
         Args:
             on_event: 收到测量事件时调用的回调。
-            name_prefix: 用于识别体重秤的设备名前缀（不区分大小写）。
             height_cm: 身高（厘米），用于触发阻抗测量与体成分估算。
             age: 年龄（岁）。
             is_male: 是否男性。
+            device_type: 设备型号字节，默认 0x29，收到帧后会被真实值覆盖。
         """
         self._on_event = on_event
-        self._prefix = (name_prefix or "").strip().upper()
         self.last: dict[str, Any] | None = None
-        self.connected = False
-        self.error: str | None = None
         self.profile: dict[str, Any] = {
-            "height_cm": height_cm,
-            "age": age,
+            "height_cm": int(height_cm),
+            "age": int(age),
             "sex": "male" if is_male else "female",
         }
-        self._device_type = DEFAULT_DEVICE_TYPE
-        self._candidates: dict[str, tuple[float, str, int]] = {}
-        self._address: str | None = None
+        self._device_type = device_type & 0xFF
         # 称重会话编号：每次「重新踩秤」递增，用于合并同一次称重的重复稳定帧
         self._session = 0
         self._last_stable: bool | None = None
-        self._loop: asyncio.AbstractEventLoop | None = None
-        self._wake = asyncio.Event()
-        self._done: asyncio.Event | None = None
-        self._task: asyncio.Task[None] | None = None
-        self._running = False
-
-    async def start(self) -> None:
-        """启动后台连接任务。"""
-        if self._running:
-            return
-        self._loop = asyncio.get_running_loop()
-        self._running = True
-        self._task = asyncio.create_task(self._run())
-
-    async def stop(self) -> None:
-        """停止后台任务并断开连接。"""
-        self._running = False
-        if self._done is not None:
-            self._done.set()
-        task, self._task = self._task, None
-        if task is not None:
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
 
     def set_profile(self, height_cm: int, age: int, sex: str) -> None:
-        """更新用户资料并重新估算已有测量结果。
+        """更新用户资料并重新估算最近一次测量结果。
 
         Args:
             height_cm: 身高（厘米）。
@@ -252,67 +219,7 @@ class ScaleReader:
             self.last["profile"] = dict(self.profile)
             self._recompute(self.last)
 
-    def note_device(self, address: str, name: str, rssi: int) -> None:
-        """登记一个扫描到的候选设备。
-
-        Args:
-            address: 设备地址。
-            name: 广播中出现的设备名。
-            rssi: 信号强度。
-        """
-        label = (name or "").upper()
-        if self._prefix and not label.startswith(self._prefix):
-            return
-        self._candidates[address] = (time.time(), name, rssi)
-        loop = self._loop
-        if loop is not None:
-            try:
-                loop.call_soon_threadsafe(self._wake.set)
-            except RuntimeError:
-                pass
-
-    def _pick(self) -> str | None:
-        """从有效期内的候选中挑选信号最强的一个。
-
-        Returns:
-            设备地址；无可用候选时返回 None。
-        """
-        now = time.time()
-        for address in list(self._candidates):
-            if now - self._candidates[address][0] > CANDIDATE_TTL:
-                self._candidates.pop(address, None)
-        if not self._candidates:
-            return None
-        return max(self._candidates.items(), key=lambda item: item[1][2])[0]
-
-    async def _run(self) -> None:
-        """主循环：等待候选设备、连接、断线后重试。"""
-        while self._running:
-            address = self._pick()
-            if address is None:
-                self._wake.clear()
-                try:
-                    await asyncio.wait_for(self._wake.wait(), timeout=3.0)
-                except asyncio.TimeoutError:
-                    pass
-                continue
-            try:
-                await self._connect_and_read(address)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                self.error = f"{type(exc).__name__}: {exc}"
-                logging.info("体重秤连接失败：%s", self.error)
-                self.connected = False
-            else:
-                self.error = None
-            finally:
-                self.connected = False
-            if not self._running:
-                break
-            await asyncio.sleep(2.0)
-
-    def _build_user_info(self) -> bytes:
+    def build_user_info(self) -> bytes:
         """构造「设置时间 + 用户资料」包（0xD0），使能阻抗测量。
 
         Returns:
@@ -341,76 +248,6 @@ class ScaleReader:
         packet.append(sum(packet[2:19]) & 0xFF)  # 校验和
         return bytes(packet)
 
-    async def _send_profile_loop(self, client: BleakClient, done: asyncio.Event) -> None:
-        """周期性下发用户资料，直到连接断开。
-
-        Args:
-            client: 已连接的客户端。
-            done: 断线信号。
-        """
-        while not done.is_set():
-            try:
-                await client.write_gatt_char(FFB1_UUID, self._build_user_info(), response=False)
-            except Exception as exc:  # noqa: BLE001
-                logging.debug("下发体重秤资料包失败：%s", exc)
-            try:
-                await asyncio.wait_for(done.wait(), timeout=PROFILE_RESEND_SECONDS)
-            except asyncio.TimeoutError:
-                pass
-
-    async def _connect_and_read(self, address: str) -> None:
-        """连接指定设备并持续接收通知，直到断开。
-
-        Args:
-            address: 设备地址。
-        """
-        done = asyncio.Event()
-        self._done = done
-
-        def on_disconnect(_client: BleakClient) -> None:
-            done.set()
-
-        def on_data(_char: Any, data: bytearray) -> None:
-            self._handle(bytes(data))
-
-        client = BleakClient(
-            address,
-            timeout=20.0,
-            winrt={"use_cached_services": False},
-            disconnected_callback=on_disconnect,
-        )
-        await client.connect()
-        self._address = address
-        self.connected = True
-        self.error = None
-        logging.info("体重秤已连接：%s（资料 %s）", address, self.profile)
-
-        sender = asyncio.create_task(self._send_profile_loop(client, done))
-        try:
-            await client.start_notify(FFB2_UUID, on_data)
-            await done.wait()
-        finally:
-            sender.cancel()
-            self.connected = False
-            try:
-                await client.disconnect()
-            except Exception:  # noqa: BLE001
-                logging.debug("断开体重秤时出现异常", exc_info=True)
-
-    def _device_label(self, address: str | None) -> str:
-        """取候选设备的展示名称。
-
-        Args:
-            address: 设备地址。
-
-        Returns:
-            设备名称；未登记时返回空字符串。
-        """
-        if not address:
-            return ""
-        item = self._candidates.get(address)
-        return item[1] if item else ""
-
     def _recompute(self, event: dict[str, Any]) -> None:
         """用当前资料重新计算事件里的体成分。
 
@@ -428,22 +265,24 @@ class ScaleReader:
             is_male=self.profile["sex"] == "male",
         )
 
-    def _handle(self, raw: bytes) -> None:
-        """解析通知并广播测量事件。
+    def handle_frame(self, raw: bytes, device_name: str = "") -> dict[str, Any] | None:
+        """解析一帧通知，更新会话状态并触发测量回调。
 
         Args:
-            raw: 通知的原始字节。
+            raw: 浏览器转发的通知原始字节。
+            device_name: 采集端上报的设备名，用于记录展示。
+
+        Returns:
+            解析出的测量事件；非测量帧（如资料应答）返回 None。
         """
         parsed = parse_frame(raw)
-        if parsed is None:
-            return
-        if parsed["type"] == "ack":
-            return
+        if parsed is None or parsed["type"] == "ack":
+            return None
 
         self._device_type = raw[1]
         grams = parsed["grams"]
         if grams < MIN_GRAMS or grams > MAX_GRAMS:
-            return
+            return None
 
         # 一次称重从「不稳定读数」开始；再次出现不稳定帧即视为新的一次称重
         stable = bool(parsed["stable"])
@@ -457,8 +296,8 @@ class ScaleReader:
             "stable": stable,
             "grams": grams,
             "session": self._session,
-            "device": self._device_label(self._address),
-            "address": self._address,
+            "device": device_name or "AFU",
+            "address": "",
             "profile": dict(self.profile),
             "impedance": None,
             "impedances": [],
@@ -480,3 +319,4 @@ class ScaleReader:
             self._on_event(event)
         except Exception:  # noqa: BLE001
             logging.exception("推送体重事件时出现异常")
+        return event

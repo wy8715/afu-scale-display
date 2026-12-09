@@ -12,18 +12,27 @@ import {
   openDeleteUser,
 } from "./modal.js";
 import { initThreeEffects } from "./three-effects.js";
+import { initBle, toggleScale } from "./ble.js";
+import {
+  localInitSync,
+  localQueueMeasurement,
+  localSyncPending,
+} from "./local-sync.js";
 
 const $ = (id) => document.getElementById(id);
 
 let el;
+let installPrompt = null;
 
 function initElements() {
   el = {
     clockTime: $("clockTime"), clockDate: $("clockDate"),
     wsPill: $("wsPill"), wsText: $("wsText"), scalePill: $("scalePill"), scaleText: $("scaleText"),
+    installBtn: $("installBtn"),
     weightValue: $("weightValue"), weightTime: $("weightTime"),
     memberList: $("memberList"), recordList: $("recordList"), addUserBtn: $("addUserBtn"),
     metricsDrawer: $("metricsDrawer"), drawerToggle: $("drawerToggle"), themeToggle: $("themeToggle"),
+    offlineStatus: $("offlineStatus"), offlineList: $("offlineList"), offlineSync: $("offlineSync"),
     modalLayer: $("modalLayer"), modalTitle: $("modalTitle"), modalBody: $("modalBody"),
     modalFoot: $("modalFoot"), modalClose: $("modalClose"), toasts: $("toasts"),
   };
@@ -45,6 +54,34 @@ const actions = {
   },
   deleteRecord(record) {
     openDeleteRecord(record, openModal, closeModal, el.modalLayer, el.modalTitle, el.modalBody, el.modalFoot);
+  },
+  async uploadRecordTo(record, target, label, button) {
+    if (button) {
+      button.disabled = true;
+      button.dataset.label = button.textContent;
+      button.textContent = "…";
+    }
+    try {
+      const response = await fetch(`/api/records/${encodeURIComponent(record.id)}/push`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ targets: [target] }),
+      });
+      const data = await response.json().catch(() => ({}));
+      const result = (data.results || {})[target];
+      if (result && result.ok) {
+        toastFn("ok", `已上传到 ${label}`);
+      } else {
+        toastFn("err", `${label} 上传失败：${(result && result.message) || data.error || `HTTP ${response.status}`}`);
+      }
+    } catch (error) {
+      toastFn("err", `${label} 上传请求失败`);
+    } finally {
+      if (button) {
+        button.disabled = false;
+        button.textContent = button.dataset.label || label;
+      }
+    }
   },
   deleteUser(user) {
     openDeleteUser(user, openModal, closeModal, el.modalLayer, el.modalTitle, el.modalBody, el.modalFoot);
@@ -94,6 +131,53 @@ function onMessage(data) {
 document.addEventListener("DOMContentLoaded", () => {
   initElements();
   applyTheme(document.documentElement.dataset.theme || "light");
+
+  initBle({
+    onToast: toastFn,
+    onUpdate: () => renderAll(el, actions),
+    onMeasurement: (record) => {
+      localQueueMeasurement(record).catch((error) => console.warn(error));
+    },
+  });
+  el.scalePill.addEventListener("click", () => toggleScale());
+  el.offlineSync.addEventListener("click", () => {
+    localSyncPending({ manual: true }).catch((error) => console.warn(error));
+  });
+
+  localInitSync({
+    onUpdate: () => renderAll(el, actions),
+    onToast: toastFn,
+  });
+
+  window.addEventListener("beforeinstallprompt", (event) => {
+    event.preventDefault();
+    installPrompt = event;
+    el.installBtn.hidden = false;
+  });
+  window.addEventListener("appinstalled", () => {
+    installPrompt = null;
+    el.installBtn.hidden = true;
+    toastFn("ok", "已安装到桌面");
+  });
+  el.installBtn.addEventListener("click", async () => {
+    if (!installPrompt) return;
+    installPrompt.prompt();
+    try {
+      await installPrompt.userChoice;
+    } catch (error) {
+      // 用户取消或浏览器不支持时忽略
+    }
+    installPrompt = null;
+    el.installBtn.hidden = true;
+  });
+
+  if ("serviceWorker" in navigator) {
+    window.addEventListener("load", () => {
+      navigator.serviceWorker.register("/sw.js").catch((error) => {
+        console.warn("Service Worker 注册失败", error);
+      });
+    });
+  }
 
   el.themeToggle.addEventListener("click", () => {
     applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark", true);

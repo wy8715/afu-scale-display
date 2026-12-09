@@ -1,0 +1,381 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>测量趋势 · 蚂蚁阿福秤</title>
+<link rel="manifest" href="/manifest.json">
+<link rel="apple-touch-icon" sizes="192x192" href="/icons/icon-192.png">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='28' fill='%230066cc'/%3E%3Cpath d='M20 32 Q20 24 28 24 Q36 24 36 32 L36 40' fill='none' stroke='white' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f5f5f7;
+    --panel: rgba(255, 255, 255, 0.86);
+    --text: #1d1d1f;
+    --muted: #6e6e73;
+    --line: rgba(0, 0, 0, 0.1);
+    --accent: #0066cc;
+    --accent-soft: rgba(0, 102, 204, 0.12);
+    --shadow: 0 12px 40px rgba(0, 0, 0, 0.08);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #000;
+      --panel: rgba(28, 28, 30, 0.9);
+      --text: #f5f5f7;
+      --muted: #98989d;
+      --line: rgba(255, 255, 255, 0.12);
+      --accent: #4da3ff;
+      --accent-soft: rgba(77, 163, 255, 0.16);
+      --shadow: 0 12px 40px rgba(0, 0, 0, 0.5);
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 24px clamp(16px, 4vw, 48px) 48px;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; margin-bottom: 20px; }
+  .title { display: flex; align-items: baseline; gap: 12px; }
+  h1 { font-size: clamp(22px, 3vw, 30px); margin: 0; letter-spacing: -0.02em; }
+  .sub { color: var(--muted); font-size: 14px; }
+  a.back { color: var(--accent); text-decoration: none; font-size: 15px; padding: 8px 14px; border-radius: 999px; background: var(--accent-soft); }
+  .toolbar { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 18px; }
+  .toolbar label { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 14px; }
+  select, button {
+    font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line);
+    border-radius: 10px; padding: 8px 12px; outline: none; cursor: pointer;
+  }
+  select:focus, button:focus-visible { border-color: var(--accent); }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 16px; }
+  .stat { background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 14px 16px; box-shadow: var(--shadow); }
+  .stat .k { color: var(--muted); font-size: 13px; margin-bottom: 6px; }
+  .stat .v { font-size: clamp(20px, 2.6vw, 28px); font-weight: 650; letter-spacing: -0.02em; }
+  .stat .v small { font-size: 13px; font-weight: 500; color: var(--muted); margin-left: 4px; }
+  .chart-card { background: var(--panel); border: 1px solid var(--line); border-radius: 20px; padding: 16px; box-shadow: var(--shadow); margin-bottom: 18px; }
+  .chart-card svg { width: 100%; height: auto; display: block; }
+  .empty { color: var(--muted); text-align: center; padding: 60px 16px; }
+  .table-card { background: var(--panel); border: 1px solid var(--line); border-radius: 20px; padding: 0 16px 8px; box-shadow: var(--shadow); overflow: hidden; }
+  .table-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 16px 0 12px; }
+  .table-head h2 { margin: 0; font-size: 18px; letter-spacing: -0.02em; }
+  .table-head p { margin: 4px 0 0; color: var(--muted); font-size: 13px; }
+  .upload-hint { color: var(--muted); font-size: 13px; }
+  .table-scroll { overflow: auto; max-height: 60vh; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; min-width: 780px; }
+  th, td { padding: 10px 8px; text-align: right; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align: left; }
+  th { color: var(--muted); font-weight: 500; position: sticky; top: 0; background: var(--panel); backdrop-filter: blur(12px); }
+  tr:last-child td { border-bottom: 0; }
+  .row-actions { white-space: nowrap; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); margin-right: 6px; }
+  .upload-btn {
+    border: 1px solid var(--line); background: transparent; color: var(--accent);
+    border-radius: 999px; padding: 4px 10px; font: inherit; font-size: 12px; cursor: pointer;
+  }
+  .upload-btn + .upload-btn { margin-left: 6px; }
+  .upload-btn:disabled { opacity: 0.5; cursor: default; }
+  .toast {
+    position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%) translateY(8px);
+    background: rgba(0, 0, 0, 0.82); color: #fff; padding: 10px 16px; border-radius: 999px;
+    font-size: 14px; z-index: 50; opacity: 0; pointer-events: none; transition: opacity 0.2s, transform 0.2s;
+  }
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  .toast.err { background: #b3392f; }
+  .up { color: #e05a3a; }
+  .down { color: #2f9e63; }
+  footer { color: var(--muted); font-size: 13px; margin-top: 18px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="title">
+    <h1>测量趋势</h1>
+    <span class="sub">数据来自本地 SQLite · 自动刷新</span>
+  </div>
+  <a class="back" href="/">← 返回仪表盘</a>
+</header>
+
+<div class="toolbar">
+  <label>指标
+    <select id="metric">
+      <option value="weight">体重</option>
+      <option value="body_fat">体脂率</option>
+      <option value="muscle">肌肉量</option>
+      <option value="water">水分率</option>
+      <option value="bmi">BMI</option>
+    </select>
+  </label>
+  <label>成员
+    <select id="member"><option value="">全部</option></select>
+  </label>
+  <label>范围
+    <select id="range">
+      <option value="7">近 7 天</option>
+      <option value="30" selected>近 30 天</option>
+      <option value="90">近 90 天</option>
+      <option value="0">全部</option>
+    </select>
+  </label>
+  <button id="refresh" type="button">刷新</button>
+</div>
+
+<section class="stats" id="stats"></section>
+<section class="chart-card"><div id="chart"></div></section>
+<section class="table-card">
+  <div class="table-head">
+    <div>
+      <h2>测量记录完整列表</h2>
+      <p>共 <b id="tableCount">0</b> 条 · 不受上方时间范围影响</p>
+    </div>
+    <span class="upload-hint" id="uploadHint">可在右侧直接上传单条记录</span>
+  </div>
+  <div class="table-scroll">
+    <table>
+      <thead><tr><th>时间</th><th>成员</th><th>体重 kg</th><th>体脂 %</th><th>肌肉 kg</th><th>水分 %</th><th>BMI</th><th>上传</th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+  </div>
+</section>
+<footer id="foot"></footer>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script>
+const METRICS = {
+  weight: { label: "体重", unit: "kg", dec: 2, pick: (r) => r.kg },
+  body_fat: { label: "体脂率", unit: "%", dec: 1, pick: (r) => r.body && r.body.body_fat },
+  muscle: { label: "肌肉量", unit: "kg", dec: 2, pick: (r) => r.body && r.body.muscle },
+  water: { label: "水分率", unit: "%", dec: 1, pick: (r) => r.body && r.body.water },
+  bmi: { label: "BMI", unit: "", dec: 2, pick: (r) => r.body && r.body.bmi },
+};
+const $ = (id) => document.getElementById(id);
+const TARGETS = {
+  intervals: { label: "ICU", name: "Intervals.icu" },
+  sparkyfitness: { label: "Sparky", name: "SparkyFitness" },
+};
+let allRecords = [];
+let users = [];
+let enabledTargets = [];
+let toastTimer = null;
+
+function fmtTime(ts) {
+  return new Date(ts).toLocaleString("zh-CN", { hour12: false });
+}
+function fmtDay(ts) {
+  const d = new Date(ts);
+  return `${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+function esc(text) {
+  return String(text == null ? "" : text).replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  }[c]));
+}
+function memberName(r) {
+  return r.user_name || "未归属";
+}
+function colorOf(r) {
+  const user = users.find((u) => u.id === r.user_id);
+  return (user && user.color) || "#8e8e93";
+}
+
+async function load() {
+  const [recRes, userRes, statusRes] = await Promise.all([
+    fetch("/api/records?limit=1000", { cache: "no-store" }),
+    fetch("/api/users", { cache: "no-store" }),
+    fetch("/api/status", { cache: "no-store" }),
+  ]);
+  const recData = await recRes.json();
+  const userData = await userRes.json();
+  const statusData = await statusRes.json().catch(() => ({}));
+  allRecords = Array.isArray(recData.records) ? recData.records : [];
+  users = Array.isArray(userData.users) ? userData.users : [];
+  enabledTargets = Array.isArray(statusData.integrations) ? statusData.integrations : [];
+  $("uploadHint").textContent = enabledTargets.length
+    ? "可在右侧直接上传单条记录"
+    : "未配置上传目标（config.local.json）";
+  const select = $("member");
+  const current = select.value;
+  select.innerHTML = '<option value="">全部</option>' + users
+    .map((u) => `<option value="${esc(u.id)}">${esc(u.name)}</option>`)
+    .join("");
+  if ([...select.options].some((o) => o.value === current)) select.value = current;
+  render();
+}
+
+function filtered() {
+  const metric = METRICS[$("metric").value] || METRICS.weight;
+  const member = $("member").value;
+  const days = Number($("range").value) || 0;
+  const cutoff = days ? Date.now() - days * 86400000 : 0;
+  return allRecords
+    .filter((r) => (!member || r.user_id === member) && r.ts >= cutoff)
+    .map((r) => ({ record: r, value: metric.pick(r) }))
+    .filter((p) => Number.isFinite(p.value))
+    .sort((a, b) => a.record.ts - b.record.ts);
+}
+
+function render() {
+  const metric = METRICS[$("metric").value] || METRICS.weight;
+  const points = filtered();
+  drawStats(points, metric);
+  drawChart(points, metric);
+  drawTable();
+  $("foot").textContent = `共 ${points.length} 条有效记录 · 更新于 ${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`;
+}
+
+function drawStats(points, metric) {
+  const box = $("stats");
+  if (!points.length) { box.innerHTML = ""; return; }
+  const values = points.map((p) => p.value);
+  const last = values[values.length - 1];
+  const prev = values.length > 1 ? values[values.length - 2] : null;
+  const diff = prev == null ? null : last - prev;
+  const unit = metric.unit ? `<small>${metric.unit}</small>` : "";
+  const diffHtml = diff == null ? "—" : `${diff > 0 ? "+" : ""}${diff.toFixed(metric.dec)}${metric.unit}`;
+  const diffClass = diff == null ? "" : diff > 0 ? "up" : diff < 0 ? "down" : "";
+  box.innerHTML = `
+    <div class="stat"><div class="k">最新${metric.label}</div><div class="v">${last.toFixed(metric.dec)}${unit}</div></div>
+    <div class="stat"><div class="k">较上次</div><div class="v ${diffClass}">${diffHtml}</div></div>
+    <div class="stat"><div class="k">最低</div><div class="v">${Math.min(...values).toFixed(metric.dec)}${unit}</div></div>
+    <div class="stat"><div class="k">最高</div><div class="v">${Math.max(...values).toFixed(metric.dec)}${unit}</div></div>
+    <div class="stat"><div class="k">记录数</div><div class="v">${points.length}</div></div>`;
+}
+
+function drawChart(points, metric) {
+  const box = $("chart");
+  if (!points.length) {
+    box.innerHTML = '<p class="empty">所选范围内暂无数据</p>';
+    return;
+  }
+  const W = 960, H = 360, padL = 58, padR = 24, padT = 24, padB = 42;
+  const iw = W - padL - padR, ih = H - padT - padB;
+  const values = points.map((p) => p.value);
+  let min = Math.min(...values), max = Math.max(...values);
+  if (min === max) { min -= 1; max += 1; }
+  const span = max - min;
+  min -= span * 0.12; max += span * 0.12;
+  const t0 = points[0].record.ts;
+  const t1 = points[points.length - 1].record.ts;
+  const x = (ts) => padL + (t1 === t0 ? iw / 2 : ((ts - t0) / (t1 - t0)) * iw);
+  const y = (v) => padT + ih - ((v - min) / (max - min)) * ih;
+
+  const grid = [];
+  for (let i = 0; i <= 4; i += 1) {
+    const gy = padT + (ih / 4) * i;
+    const val = max - ((max - min) / 4) * i;
+    grid.push(`<line x1="${padL}" y1="${gy}" x2="${W - padR}" y2="${gy}" stroke="var(--line)" stroke-dasharray="3 5"/>`);
+    grid.push(`<text x="${padL - 10}" y="${gy + 4}" text-anchor="end" font-size="12" fill="var(--muted)">${val.toFixed(metric.dec)}</text>`);
+  }
+
+  const xTicks = Math.min(5, points.length);
+  const xt = [];
+  for (let i = 0; i < xTicks; i += 1) {
+    const idx = xTicks === 1 ? 0 : Math.round((points.length - 1) * (i / (xTicks - 1)));
+    const ts = points[idx].record.ts;
+    xt.push(`<text x="${x(ts)}" y="${H - 14}" text-anchor="middle" font-size="12" fill="var(--muted)">${fmtDay(ts)}</text>`);
+  }
+
+  const line = points.map((p, i) => `${i ? "L" : "M"}${x(p.record.ts).toFixed(1)},${y(p.value).toFixed(1)}`).join(" ");
+  const area = `${line} L${x(t1).toFixed(1)},${padT + ih} L${x(t0).toFixed(1)},${padT + ih} Z`;
+  const dots = points.map((p) => {
+    const cx = x(p.record.ts).toFixed(1), cy = y(p.value).toFixed(1);
+    return `<circle cx="${cx}" cy="${cy}" r="3.5" fill="${colorOf(p.record)}" stroke="var(--panel)" stroke-width="1.5">
+      <title>${esc(fmtTime(p.record.ts))} · ${esc(memberName(p.record))} · ${p.value.toFixed(metric.dec)}${metric.unit}</title>
+    </circle>`;
+  }).join("");
+
+  box.innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${metric.label}趋势图">
+    <defs><linearGradient id="areaFill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="var(--accent)" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="var(--accent)" stop-opacity="0"/>
+    </linearGradient></defs>
+    ${grid.join("")}
+    <path d="${area}" fill="url(#areaFill)"/>
+    <path d="${line}" fill="none" stroke="var(--accent)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+    ${dots}${xt.join("")}
+  </svg>`;
+}
+
+function drawTable() {
+  const member = $("member").value;
+  const visible = allRecords.filter((r) => !member || r.user_id === member);
+  const rows = visible
+    .map((r) => {
+      const b = r.body || {};
+      const num = (v, d) => (Number.isFinite(v) ? Number(v).toFixed(d) : "—");
+      const actions = enabledTargets
+        .map((key) => {
+          const target = TARGETS[key];
+          if (!target) return "";
+          return `<button class="upload-btn" type="button" data-upload="${esc(key)}" data-id="${esc(r.id)}" title="上传到 ${esc(target.name)}">${esc(target.label)}</button>`;
+        })
+        .join("");
+      return `<tr>
+        <td><span class="dot" style="background:${colorOf(r)}"></span>${esc(fmtTime(r.ts))}</td>
+        <td>${esc(memberName(r))}</td>
+        <td>${num(r.kg, 2)}</td>
+        <td>${num(b.body_fat, 1)}</td>
+        <td>${num(b.muscle, 2)}</td>
+        <td>${num(b.water, 1)}</td>
+        <td>${num(b.bmi, 2)}</td>
+        <td class="row-actions">${actions}</td>
+      </tr>`;
+    })
+    .join("");
+  $("tableCount").textContent = visible.length;
+  $("rows").innerHTML = rows || '<tr><td colspan="8" style="text-align:center;color:var(--muted);padding:36px">暂无记录</td></tr>';
+}
+
+async function uploadRecord(id, target, button) {
+  const info = TARGETS[target] || { name: target };
+  const previous = button.textContent;
+  button.disabled = true;
+  button.textContent = "…";
+  try {
+    const response = await fetch(`/api/records/${encodeURIComponent(id)}/push`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ targets: [target] }),
+    });
+    const data = await response.json().catch(() => ({}));
+    const result = (data.results || {})[target];
+    if (result && result.ok) {
+      showToast(`已上传到 ${info.name}`);
+    } else {
+      showToast(`${info.name} 上传失败：${(result && result.message) || data.error || `HTTP ${response.status}`}`, true);
+    }
+  } catch (error) {
+    showToast(`${info.name} 上传请求失败`, true);
+  } finally {
+    button.disabled = false;
+    button.textContent = previous;
+  }
+}
+
+function showToast(text, isError = false) {
+  const toast = $("toast");
+  toast.textContent = text;
+  toast.classList.toggle("err", isError);
+  toast.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toast.classList.remove("show"), 2600);
+}
+
+$("rows").addEventListener("click", (event) => {
+  const button = event.target.closest("button[data-upload]");
+  if (!button) return;
+  uploadRecord(button.dataset.id, button.dataset.upload, button);
+});
+
+$("metric").addEventListener("change", render);
+$("member").addEventListener("change", render);
+$("range").addEventListener("change", render);
+$("refresh").addEventListener("click", load);
+load();
+setInterval(load, 30000);
+</script>
+</body>
+</html>

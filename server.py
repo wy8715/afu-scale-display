@@ -2,11 +2,14 @@
 # -*- coding: utf-8 -*-
 """蚂蚁阿福体重秤 Web 服务（AntAF）。
 
-浏览器无法直接连接 BLE 设备，因此由本服务负责：
-1. 使用 bleak 扫描附近的 BLE 广播，发现并连接体重秤；
-2. 解析秤推送的重量 / 阻抗帧，按 BIA 公式估算身体成分；
-3. 维护成员档案与测量记录，通过 WebSocket 实时推送到网页；
-4. 提供静态页面（iPad 大屏仪表盘）与调试用的 JSON 状态接口。
+蓝牙采集交给浏览器 Web Bluetooth（Chrome / Edge，需 HTTPS 或 localhost）：
+
+1. 页面连接体重秤，订阅 FFB2 通知，把原始帧通过 WebSocket 转发给本服务；
+2. 本服务解析帧，按 BIA 公式估算身体成分；
+3. 维护成员档案与测量记录，并实时推送到所有已打开页面；
+4. 提供静态页面（大屏仪表盘）与调试用的 JSON 状态接口。
+
+后端不直接操作蓝牙，也不依赖 bleak。
 """
 
 from __future__ import annotations
@@ -21,12 +24,10 @@ from pathlib import Path
 from typing import Any
 
 from aiohttp import WSMsgType, web
-from bleak import BleakScanner
-from bleak.backends.device import BLEDevice
-from bleak.backends.scanner import AdvertisementData
 
 from weight.db import Database
-from weight.scale_reader import ScaleReader
+from weight.integrations import Integrations, load_config
+from weight.scale_protocol import ScaleProtocol
 
 BASE_DIR = Path(__file__).resolve().parent
 # 前端静态资源目录
@@ -35,81 +36,81 @@ WEB_DIR = BASE_DIR / "weight" / "web"
 DB_PATH = BASE_DIR / "weight" / "antaf.db"
 # 旧 JSON 文件路径（首次运行时迁移）
 JSON_PATH = BASE_DIR / "weight" / "weight_store.json"
+# 外部推送配置（含 API Key，已在 .gitignore 中忽略）
+CONFIG_PATH = BASE_DIR / "config.local.json"
+# 测量后再等待一段时间推送，给阻抗帧留出补全时间
+PUSH_DELAY_SECONDS = 8.0
 
-# 超过该秒数未再收到广播的设备会从列表移除
-STALE_SECONDS = 120
 # 访问令牌 Cookie 名称
 TOKEN_COOKIE = "antaf_token"
+# 资料包重发间隔（秒）：保持下发时间新鲜，并确保秤唤醒后不会丢失资料
+PROFILE_RESEND_SECONDS = 15.0
+# 只读数据接口的 CORS 头，便于其他应用直接调用
+CORS_HEADERS = {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type",
+}
 
 
 class ScaleHub:
-    """维护体重秤连接状态、测量记录与 WebSocket 客户端集合。"""
+    """维护测量记录、采集端状态与 WebSocket 客户端集合。"""
 
     def __init__(
         self,
-        scale_enabled: bool = True,
-        scale_match: str = "AFU",
-        scale_height: int = 173,
-        scale_age: int = 25,
-        scale_sex: str = "male",
+        default_height_cm: int = 173,
+        default_age: int = 25,
+        default_sex: str = "male",
         db_path: str | Path = DB_PATH,
         json_path: str | Path = JSON_PATH,
+        config_path: str | Path = CONFIG_PATH,
     ) -> None:
         """初始化集线器。
 
         Args:
-            scale_enabled: 是否启用体重秤读取。
-            scale_match: 体重秤的设备名前缀，用于从扫描结果中筛选。
-            scale_height: 首个成员的身高（厘米），用于触发阻抗测量与体成分估算。
-            scale_age: 首个成员的年龄（岁）。
-            scale_sex: 首个成员的性别，male 或 female。
+            default_height_cm: 首个成员的身高（厘米），用于默认档案与体成分估算。
+            default_age: 首个成员的年龄（岁）。
+            default_sex: 首个成员的性别，male 或 female。
             db_path: SQLite 数据库文件路径。
             json_path: 旧 JSON 文件路径（首次运行时迁移）。
+            config_path: 外部推送配置文件路径。
         """
         self.store = Database(
             db_path=db_path,
-            default_height_cm=scale_height,
-            default_age=scale_age,
-            default_sex=scale_sex,
+            default_height_cm=default_height_cm,
+            default_age=default_age,
+            default_sex=default_sex,
             json_path=json_path,
         )
+        self.integrations = Integrations(load_config(config_path))
         profile = self.store.active_profile()
-        self.scale = (
-            ScaleReader(
-                on_event=self._on_scale_event,
-                name_prefix=scale_match,
-                height_cm=profile["height_cm"],
-                age=profile["age"],
-                is_male=profile["sex"] == "male",
-            )
-            if scale_enabled
-            else None
+        self.proto = ScaleProtocol(
+            on_event=self._on_scale_event,
+            height_cm=profile["height_cm"],
+            age=profile["age"],
+            is_male=profile["sex"] == "male",
         )
-        # 扫描到的设备：地址 -> {address, name, rssi, first_seen, last_seen}
-        self.devices: dict[str, dict[str, Any]] = {}
         self.clients: set[web.WebSocketResponse] = set()
-        self.scanner: BleakScanner | None = None
-        self.scanning = False
-        self.scan_error: str | None = None
-        self._scan_lock = asyncio.Lock()
+        # 正在采集的浏览器：连接 -> {device, since, last_frame}
+        self.collectors: dict[web.WebSocketResponse, dict[str, Any]] = {}
         self._events: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=512)
         self._tasks: list[asyncio.Task[Any]] = []
+        # 记录 ID -> 延迟推送任务，用于合并阻抗帧后再推送
+        self._push_tasks: dict[str, asyncio.Task[Any]] = {}
 
     async def start(self) -> None:
-        """启动后台任务、体重秤读取与 BLE 扫描。"""
+        """启动事件广播、资料包刷新与外部推送。"""
+        await self.integrations.start()
         self._tasks = [
             asyncio.create_task(self._pump()),
-            asyncio.create_task(self._ticker()),
+            asyncio.create_task(self._profile_ticker()),
         ]
-        if self.scale is not None:
-            await self.scale.start()
-        await self.start_scan()
 
     async def stop(self) -> None:
-        """停止扫描并结束后台任务。"""
-        await self.stop_scan()
-        if self.scale is not None:
-            await self.scale.stop()
+        """结束后台任务并关闭外部连接。"""
+        for task in self._push_tasks.values():
+            task.cancel()
+        self._push_tasks.clear()
         for task in self._tasks:
             task.cancel()
         for task in self._tasks:
@@ -118,57 +119,86 @@ class ScaleHub:
             except asyncio.CancelledError:
                 pass
         self._tasks.clear()
-
-    async def start_scan(self) -> None:
-        """开始 BLE 主动扫描；失败时记录错误并推送给页面。"""
-        async with self._scan_lock:
-            if self.scanning:
-                return
-            try:
-                scanner = BleakScanner(
-                    detection_callback=self._on_advertisement,
-                    scanning_mode="active",
-                )
-                await scanner.start()
-            except Exception as exc:  # 蓝牙适配器不可用等
-                logging.exception("启动 BLE 扫描失败")
-                self.scanning = False
-                self.scan_error = (
-                    f"蓝牙扫描启动失败：{exc}。请确认电脑蓝牙已开启，"
-                    "并在系统设置中允许应用访问蓝牙。"
-                )
-            else:
-                self.scanner = scanner
-                self.scanning = True
-                self.scan_error = None
-                logging.info("BLE 扫描已启动")
-            self._put(self._status_event())
-
-    async def stop_scan(self) -> None:
-        """停止 BLE 扫描。"""
-        async with self._scan_lock:
-            scanner, self.scanner = self.scanner, None
-            self.scanning = False
-            if scanner is not None:
-                try:
-                    await scanner.stop()
-                except Exception:
-                    logging.warning("停止 BLE 扫描时出现异常", exc_info=True)
-                else:
-                    logging.info("BLE 扫描已停止")
-            self._put(self._status_event())
+        await self.integrations.close()
 
     def _on_scale_event(self, event: dict[str, Any]) -> None:
-        """体重秤测量回调：写入记录并推送页面。
+        """测量回调：写入记录并推送页面。
 
         Args:
-            event: 秤读取器解析出的测量事件。
+            event: 协议模块解析出的测量事件。
         """
         before = self.store.version
         record = self.store.add_measurement(event)
         self._put({"type": "weight", **event})
         if record is not None and self.store.version != before:
+            impedance = record.get("impedance")
+            logging.info(
+                "已保存测量记录 %s：%.2f kg%s",
+                record["id"],
+                float(record["kg"]),
+                f"，阻抗 {float(impedance):.0f} Ω" if impedance else "",
+            )
+            self._schedule_push(record["id"])
             self._put_weight_state()
+
+    def ingest_record(
+        self, payload: dict[str, Any]
+    ) -> tuple[dict[str, Any], bool]:
+        """接收 PWA 上传的完整记录，按 UUID 幂等入库。
+
+        Args:
+            payload: PWA 提交的记录。
+
+        Returns:
+            ``(记录, 是否重复)``。
+        """
+        record, duplicate = self.store.add_synced_record(payload)
+        if duplicate:
+            logging.info("忽略重复上传记录 %s", record["id"])
+            return record, True
+        impedance = record.get("impedance")
+        logging.info(
+            "已接收 PWA 记录 %s：%.2f kg%s",
+            record["id"],
+            float(record["kg"]),
+            f"，阻抗 {float(impedance):.0f} Ω" if impedance else "",
+        )
+        self._put({"type": "weight", **record})
+        self._schedule_push(record["id"])
+        self._put_weight_state()
+        return record, False
+
+    def _schedule_push(self, record_id: str) -> None:
+        """延迟推送一条记录，期间如有更新则合并。
+
+        Args:
+            record_id: 记录 ID。
+        """
+        if not self.integrations.enabled or not self.integrations.auto_enabled:
+            return
+        old = self._push_tasks.pop(record_id, None)
+        if old is not None:
+            old.cancel()
+        self._push_tasks[record_id] = asyncio.create_task(self._push_later(record_id))
+
+    async def _push_later(self, record_id: str) -> None:
+        """等待阻抗帧补全后把最新记录推送到外部服务。
+
+        Args:
+            record_id: 记录 ID。
+        """
+        try:
+            await asyncio.sleep(PUSH_DELAY_SECONDS)
+            record = self.store.get_record(record_id)
+            if record is not None:
+                await self.integrations.push(record)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            logging.exception("推送测量记录时出现异常")
+        finally:
+            if self._push_tasks.get(record_id) is asyncio.current_task():
+                self._push_tasks.pop(record_id, None)
 
     def _put_weight_state(self) -> None:
         """把成员档案与记录快照放入推送队列。"""
@@ -183,15 +213,24 @@ class ScaleHub:
         """
         self._put({"type": "notice", "level": level, "text": text})
 
-    def _sync_scale_profile(self) -> None:
-        """把当前生效成员的资料下发给秤（阻抗测量需要资料包）。"""
-        if self.scale is None:
-            return
+    def sync_profile(self, broadcast: bool = True) -> str:
+        """把当前生效成员的资料同步给解析器，并返回资料包十六进制。
+
+        Args:
+            broadcast: 是否把新资料包推送给已连接的页面。
+
+        Returns:
+            下发给秤的资料包（十六进制字符串）。
+        """
         profile = self.store.active_profile()
-        self.scale.set_profile(profile["height_cm"], profile["age"], profile["sex"])
+        self.proto.set_profile(profile["height_cm"], profile["age"], profile["sex"])
+        packet = self.proto.build_user_info().hex()
+        if broadcast:
+            self._put({"type": "profile_packet", "hex": packet})
+        return packet
 
     def assign_record(self, record_id: str, user_id: str | None) -> dict[str, Any] | None:
-        """把一条测量记录归属到成员，并同步秤资料与页面状态。
+        """把一条测量记录归属到成员，并同步资料与页面状态。
 
         Args:
             record_id: 记录 ID。
@@ -204,9 +243,104 @@ class ScaleHub:
         if record is None:
             self._notice("记录或成员不存在，归属失败")
             return None
-        self._sync_scale_profile()
+        self.sync_profile()
         self._put_weight_state()
+        # 配置了成员过滤时，归属完成后才推送
+        if self.integrations.needs_assignment():
+            self._schedule_push(record["id"])
         return record
+
+    def _collector_list(self) -> list[dict[str, Any]]:
+        """生成当前采集端的摘要列表。
+
+        Returns:
+            采集端信息列表。
+        """
+        now = time.time()
+        items = []
+        for rec in self.collectors.values():
+            last = rec.get("last_frame")
+            items.append(
+                {
+                    "device": rec.get("device") or "AFU",
+                    "since": round(rec.get("since") or now * 1000),
+                    "lastFrame": round(last * 1000) if last else None,
+                }
+            )
+        return items
+
+    def _collector_event(self) -> dict[str, Any]:
+        """构建采集端状态事件。
+
+        Returns:
+            可直接广播的字典。
+        """
+        items = self._collector_list()
+        return {
+            "type": "ble_state",
+            "active": bool(items),
+            "count": len(items),
+            "collectors": items,
+            "ts": round(time.time() * 1000),
+        }
+
+    def _collector(self, ws: web.WebSocketResponse) -> dict[str, Any]:
+        """取得（必要时创建）某个客户端的采集登记。
+
+        Args:
+            ws: 客户端 WebSocket。
+
+        Returns:
+            该客户端的采集登记字典。
+        """
+        rec = self.collectors.get(ws)
+        if rec is None:
+            rec = {
+                "device": "AFU",
+                "since": round(time.time() * 1000),
+                "last_frame": None,
+            }
+            self.collectors[ws] = rec
+        return rec
+
+    def update_ble_state(self, ws: web.WebSocketResponse, data: dict[str, Any]) -> None:
+        """更新浏览器上报的蓝牙连接状态。
+
+        Args:
+            ws: 上报状态的客户端。
+            data: 指令内容，connected 为真表示已连接。
+        """
+        if not data.get("connected"):
+            if self.collectors.pop(ws, None) is not None:
+                self._put(self._collector_event())
+            return
+        rec = self._collector(ws)
+        if data.get("device"):
+            rec["device"] = str(data["device"])
+        rec["last_frame"] = time.time()
+        self._put(self._collector_event())
+
+    def ingest_frame(self, ws: web.WebSocketResponse, data: dict[str, Any]) -> None:
+        """接收浏览器转发的原始通知帧并交给协议模块解析。
+
+        Args:
+            ws: 转发帧的客户端。
+            data: 指令内容，hex 为原始帧的十六进制字符串。
+        """
+        text = str(data.get("hex") or "").strip()
+        if not text:
+            return
+        try:
+            raw = bytes.fromhex(text)
+        except ValueError:
+            return
+        rec = self._collector(ws)
+        if not rec.get("last_frame"):
+            self._put(self._collector_event())
+        if data.get("device"):
+            rec["device"] = str(data["device"])
+        rec["last_frame"] = time.time()
+        self.proto.handle_frame(raw, device_name=str(rec.get("device") or "AFU"))
 
     def snapshot(self, include_store: bool = False) -> dict[str, Any]:
         """生成当前的状态快照。
@@ -217,49 +351,31 @@ class ScaleHub:
         Returns:
             可直接序列化为 JSON 的字典。
         """
-        now = time.time()
-        items = [
-            {
-                "address": rec["address"],
-                "name": rec["name"],
-                "rssi": rec["rssi"],
-                "ageMs": int((now - rec["last_seen"]) * 1000),
-                "firstSeen": round(rec["first_seen"] * 1000),
-            }
-            for rec in self.devices.values()
-        ]
-        items.sort(key=lambda item: -item["rssi"])
         result: dict[str, Any] = {
-            "type": "devices",
-            "ts": round(now * 1000),
-            "scanning": self.scanning,
-            "error": self.scan_error,
-            "weight": self.scale.last if self.scale is not None else None,
-            "scale": {
-                "enabled": self.scale is not None,
-                "connected": bool(self.scale is not None and self.scale.connected),
-                "error": self.scale.error if self.scale is not None else None,
-                "profile": (
-                    dict(self.scale.profile) if self.scale is not None else None
-                ),
-            },
-            "devices": items,
+            "type": "status",
+            "ts": round(time.time() * 1000),
+            "weight": self.proto.last,
+            "profile": dict(self.proto.profile),
+            "collectors": self._collector_list(),
+            "profilePacket": self.proto.build_user_info().hex(),
+            "integrations": self.integrations.target_names(),
         }
         if include_store:
             result["weightStore"] = self.store.state()
         return result
 
-    def _status_event(self) -> dict[str, Any]:
-        """构建扫描状态事件。
+    def hello(self) -> dict[str, Any]:
+        """生成 WebSocket 建连时的首包。
 
         Returns:
-            状态事件字典。
+            包含最近测量与采集端状态的字典。
         """
         return {
-            "type": "status",
-            "scanning": self.scanning,
-            "error": self.scan_error,
+            "type": "hello",
             "ts": round(time.time() * 1000),
+            "weight": self.proto.last,
+            "collectors": self._collector_list(),
+            "integrations": self.integrations.target_names(),
         }
 
     def _put(self, event: dict[str, Any]) -> None:
@@ -283,12 +399,17 @@ class ScaleHub:
             event = await self._events.get()
             await self._broadcast(event)
 
-    async def _ticker(self) -> None:
-        """每秒推送一次状态快照，并清理长时间未出现的设备。"""
+    async def _profile_ticker(self) -> None:
+        """周期性广播最新资料包（时间戳随时间刷新）。"""
         while True:
-            await asyncio.sleep(1.0)
-            self._prune()
-            self._put(self.snapshot())
+            await asyncio.sleep(PROFILE_RESEND_SECONDS)
+            if self.clients:
+                self._put(
+                    {
+                        "type": "profile_packet",
+                        "hex": self.proto.build_user_info().hex(),
+                    }
+                )
 
     async def _broadcast(self, event: dict[str, Any]) -> None:
         """向所有 WebSocket 客户端发送事件。
@@ -307,60 +428,41 @@ class ScaleHub:
                 stale.append(ws)
         for ws in stale:
             self.clients.discard(ws)
+            self.collectors.pop(ws, None)
 
-    def _prune(self) -> None:
-        """移除超过 STALE_SECONDS 未再出现广播的设备。"""
-        now = time.time()
-        expired = [
-            address
-            for address, rec in self.devices.items()
-            if now - rec["last_seen"] > STALE_SECONDS
-        ]
-        for address in expired:
-            self.devices.pop(address, None)
 
-    def _on_advertisement(self, device: BLEDevice, adv: AdvertisementData) -> None:
-        """bleak 扫描回调，登记设备并把候选报给秤读取器。
+async def manifest_handler(request: web.Request) -> web.FileResponse:
+    """返回 PWA manifest。"""
+    return web.FileResponse(
+        WEB_DIR / "manifest.json",
+        headers={
+            "Cache-Control": "no-cache",
+            "Content-Type": "application/manifest+json",
+        },
+    )
 
-        Args:
-            device: 被发现的 BLE 设备。
-            adv: 该设备的广播数据。
-        """
-        try:
-            self._ingest(device, adv)
-        except Exception:
-            logging.exception("处理广播数据时出现异常")
 
-    def _ingest(self, device: BLEDevice, adv: AdvertisementData) -> None:
-        """合并一次广播到设备记录。
+async def service_worker_handler(request: web.Request) -> web.FileResponse:
+    """返回 Service Worker 脚本，允许其控制根路径。"""
+    return web.FileResponse(
+        WEB_DIR / "sw.js",
+        headers={
+            "Cache-Control": "no-cache",
+            "Content-Type": "application/javascript; charset=utf-8",
+            "Service-Worker-Allowed": "/",
+        },
+    )
 
-        体重秤平时休眠、不主动广播，因此这里只负责把扫描到的设备名与
-        信号强度报给读取器，由读取器决定连接哪一个。
 
-        Args:
-            device: 被发现的 BLE 设备。
-            adv: 该设备的广播数据。
-        """
-        now = time.time()
-        address = device.address
-        name = (adv.local_name or getattr(device, "name", None) or "").strip()
-        rec = self.devices.get(address)
-        if rec is None:
-            rec = {
-                "address": address,
-                "name": name,
-                "rssi": adv.rssi,
-                "first_seen": now,
-                "last_seen": now,
-            }
-            self.devices[address] = rec
-        rec["rssi"] = adv.rssi
-        rec["last_seen"] = now
-        if name:
-            rec["name"] = name
-
-        if self.scale is not None and name:
-            self.scale.note_device(address, name, adv.rssi)
+async def icon_handler(request: web.Request) -> web.FileResponse:
+    """返回 PWA 图标。"""
+    name = request.match_info.get("name", "")
+    if name not in {"icon-192.png", "icon-512.png"}:
+        raise web.HTTPNotFound()
+    return web.FileResponse(
+        WEB_DIR / "icons" / name,
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
 
 
 async def index_handler(request: web.Request) -> web.FileResponse:
@@ -387,7 +489,192 @@ async def status_handler(request: web.Request) -> web.Response:
         JSON 响应。
     """
     hub: ScaleHub = request.app["hub"]
-    return web.json_response(hub.snapshot(include_store=True))
+    return _api_json(hub.snapshot(include_store=True))
+
+
+def _api_json(data: Any, status: int = 200) -> web.Response:
+    """构造带 CORS 头的 JSON 响应。
+
+    Args:
+        data: 可序列化内容。
+        status: HTTP 状态码。
+
+    Returns:
+        JSON 响应。
+    """
+    return web.json_response(data, status=status, headers=CORS_HEADERS)
+
+
+def _int_param(request: web.Request, name: str) -> int | None:
+    """读取整型查询参数。
+
+    Args:
+        request: HTTP 请求。
+        name: 参数名。
+
+    Returns:
+        整数值；缺失或非法时返回 None。
+    """
+    raw = request.query.get(name)
+    if raw is None or raw == "":
+        return None
+    try:
+        return int(float(raw))
+    except (TypeError, ValueError):
+        return None
+
+
+async def records_handler(request: web.Request) -> web.Response:
+    """按条件返回测量记录，供其他应用调用。
+
+    查询参数：limit（默认 100，最大 1000）、user_id、since、until（毫秒时间戳）。
+
+    Args:
+        request: HTTP 请求。
+
+    Returns:
+        记录列表 JSON。
+    """
+    hub: ScaleHub = request.app["hub"]
+    records = hub.store.list_records(
+        limit=_int_param(request, "limit") or 100,
+        user_id=request.query.get("user_id") or None,
+        since=_int_param(request, "since"),
+        until=_int_param(request, "until"),
+    )
+    return _api_json({"type": "records", "count": len(records), "records": records})
+
+
+async def users_handler(request: web.Request) -> web.Response:
+    """返回成员档案与各自记录数。
+
+    Args:
+        request: HTTP 请求。
+
+    Returns:
+        成员列表 JSON。
+    """
+    hub: ScaleHub = request.app["hub"]
+    users = hub.store.list_users()
+    return _api_json({"type": "users", "count": len(users), "users": users})
+
+
+async def latest_handler(request: web.Request) -> web.Response:
+    """返回最近一条测量记录。
+
+    Args:
+        request: HTTP 请求。
+
+    Returns:
+        含 record 字段的 JSON；没有记录时为 None。
+    """
+    hub: ScaleHub = request.app["hub"]
+    records = hub.store.list_records(
+        limit=1, user_id=request.query.get("user_id") or None
+    )
+    return _api_json({"type": "latest", "record": records[0] if records else None})
+
+
+async def export_handler(request: web.Request) -> web.Response:
+    """导出全部成员与记录，便于备份或对接其他应用。
+
+    Args:
+        request: HTTP 请求。
+
+    Returns:
+        含 users / records 的 JSON。
+    """
+    hub: ScaleHub = request.app["hub"]
+    users = hub.store.list_users()
+    records = hub.store.list_records(limit=1000)
+    return _api_json(
+        {
+            "type": "export",
+            "exportedAt": round(time.time() * 1000),
+            "users": users,
+            "records": records,
+        }
+    )
+
+
+async def weight_ingest_handler(request: web.Request) -> web.Response:
+    """接收 PWA 的单条完整测量记录，按 UUID 去重。
+
+    Args:
+        request: HTTP 请求。
+
+    Returns:
+        入库结果；重复记录返回 duplicate=True。
+    """
+    hub: ScaleHub = request.app["hub"]
+    try:
+        payload = await request.json()
+    except (ValueError, TypeError):
+        return _api_json({"ok": False, "error": "请求体必须是 JSON"}, status=400)
+    if not isinstance(payload, dict):
+        return _api_json({"ok": False, "error": "请求体必须是对象"}, status=400)
+    try:
+        record, duplicate = hub.ingest_record(payload)
+    except ValueError as error:
+        return _api_json({"ok": False, "error": str(error)}, status=400)
+    return _api_json({"ok": True, "duplicate": duplicate, "record": record})
+
+
+async def push_record_handler(request: web.Request) -> web.Response:
+    """手动把指定记录上传到外部服务。
+
+    请求体：``{"targets": ["intervals", "sparkyfitness"]}``；
+    省略 targets 时上传到全部已启用目标。
+
+    Args:
+        request: HTTP 请求。
+
+    Returns:
+        每个目标的结果 JSON。
+    """
+    hub: ScaleHub = request.app["hub"]
+    record = hub.store.get_record(request.match_info.get("record_id"))
+    if record is None:
+        return _api_json({"ok": False, "error": "记录不存在"}, status=404)
+    try:
+        payload = await request.json()
+    except (ValueError, TypeError):
+        payload = {}
+    targets = payload.get("targets") if isinstance(payload, dict) else None
+    if targets is not None:
+        if not isinstance(targets, list):
+            return _api_json({"ok": False, "error": "targets 必须是数组"}, status=400)
+        targets = [str(item) for item in targets if str(item).strip()]
+        if not targets:
+            return _api_json(
+                {"ok": False, "error": "请选择至少一个上传目标"}, status=400
+            )
+    available = hub.integrations.target_names()
+    if not available:
+        return _api_json(
+            {"ok": False, "error": "未配置上传目标，请检查 config.local.json"},
+            status=400,
+        )
+    if targets is None:
+        targets = available
+    results = await hub.integrations.push(record, targets)
+    ok = any(item.get("ok") for item in results.values())
+    return _api_json(
+        {"ok": ok, "record_id": record["id"], "results": results},
+        status=200 if ok else 502,
+    )
+
+
+async def options_handler(request: web.Request) -> web.Response:
+    """处理 CORS 预检请求。
+
+    Args:
+        request: HTTP 请求。
+
+    Returns:
+        空响应。
+    """
+    return web.Response(status=204, headers=CORS_HEADERS)
 
 
 def _parse_user_fields(data: dict[str, Any]) -> dict[str, Any] | None:
@@ -412,7 +699,7 @@ def _parse_user_fields(data: dict[str, Any]) -> dict[str, Any] | None:
 
 
 async def websocket_handler(request: web.Request) -> web.WebSocketResponse:
-    """处理 WebSocket 连接，推送测量与档案事件。
+    """处理 WebSocket 连接：推送状态、接收蓝牙帧与档案指令。
 
     Args:
         request: WebSocket 升级请求。
@@ -425,7 +712,16 @@ async def websocket_handler(request: web.Request) -> web.WebSocketResponse:
     await ws.prepare(request)
     hub.clients.add(ws)
     try:
-        await ws.send_str(json.dumps(hub.snapshot(), ensure_ascii=False))
+        await ws.send_str(json.dumps(hub.hello(), ensure_ascii=False))
+        await ws.send_str(
+            json.dumps(
+                {
+                    "type": "profile_packet",
+                    "hex": hub.proto.build_user_info().hex(),
+                },
+                ensure_ascii=False,
+            )
+        )
         await ws.send_str(
             json.dumps(
                 {"type": "weight_state", **hub.store.state()}, ensure_ascii=False
@@ -439,10 +735,20 @@ async def websocket_handler(request: web.Request) -> web.WebSocketResponse:
             except json.JSONDecodeError:
                 continue
             action = data.get("type")
-            if action == "start_scan":
-                await hub.start_scan()
-            elif action == "stop_scan":
-                await hub.stop_scan()
+            if action == "ble_frame":
+                hub.ingest_frame(ws, data)
+            elif action == "ble_state":
+                hub.update_ble_state(ws, data)
+            elif action == "get_profile_packet":
+                await ws.send_str(
+                    json.dumps(
+                        {
+                            "type": "profile_packet",
+                            "hex": hub.proto.build_user_info().hex(),
+                        },
+                        ensure_ascii=False,
+                    )
+                )
             elif action == "add_user":
                 fields = _parse_user_fields(data)
                 if fields is None:
@@ -451,6 +757,7 @@ async def websocket_handler(request: web.Request) -> web.WebSocketResponse:
                     )
                     continue
                 hub.store.add_user(**fields)
+                hub.sync_profile()
                 hub._put_weight_state()
                 hub._notice("成员已新增", "ok")
             elif action == "update_user":
@@ -462,7 +769,7 @@ async def websocket_handler(request: web.Request) -> web.WebSocketResponse:
                 if hub.store.update_user(user_id, **fields) is None:
                     hub._notice("成员不存在，更新失败")
                     continue
-                hub._sync_scale_profile()
+                hub.sync_profile()
                 hub._put_weight_state()
                 hub._notice("成员资料已更新，名下记录体成分已重算", "ok")
             elif action == "delete_user":
@@ -471,7 +778,7 @@ async def websocket_handler(request: web.Request) -> web.WebSocketResponse:
                 if not ok:
                     hub._notice(reason)
                     continue
-                hub._sync_scale_profile()
+                hub.sync_profile()
                 hub._put_weight_state()
                 hub._notice("成员已删除", "ok")
             elif action == "assign_record":
@@ -495,6 +802,8 @@ async def websocket_handler(request: web.Request) -> web.WebSocketResponse:
                 )
     finally:
         hub.clients.discard(ws)
+        if hub.collectors.pop(ws, None) is not None:
+            hub._put(hub._collector_event())
     return ws
 
 
@@ -513,6 +822,8 @@ def make_auth_middleware(token: str) -> Any:
         request: web.Request, handler: Any
     ) -> web.StreamResponse:
         """校验访问令牌，首次带 token 打开页面时写入 Cookie。"""
+        if request.method == "OPTIONS":
+            return await handler(request)
         supplied = request.query.get("token") or request.cookies.get(TOKEN_COOKIE)
         if supplied != token:
             raise web.HTTPUnauthorized(
@@ -527,7 +838,7 @@ def make_auth_middleware(token: str) -> Any:
 
 
 async def _on_startup(app: web.Application) -> None:
-    """应用启动钩子：启动扫描与推送任务。
+    """应用启动钩子：启动推送任务。
 
     Args:
         app: aiohttp 应用。
@@ -536,7 +847,7 @@ async def _on_startup(app: web.Application) -> None:
 
 
 async def _on_shutdown(app: web.Application) -> None:
-    """应用关闭钩子：停止扫描并释放资源。
+    """应用关闭钩子：释放后台任务。
 
     Args:
         app: aiohttp 应用。
@@ -557,7 +868,17 @@ def build_app(hub: ScaleHub, token: str = "") -> web.Application:
     app = web.Application()
     app["hub"] = hub
     app.router.add_get("/", index_handler)
+    app.router.add_get("/manifest.json", manifest_handler)
+    app.router.add_get("/sw.js", service_worker_handler)
+    app.router.add_get("/icons/{name}", icon_handler)
     app.router.add_get("/api/status", status_handler)
+    app.router.add_get("/api/records", records_handler)
+    app.router.add_get("/api/users", users_handler)
+    app.router.add_get("/api/latest", latest_handler)
+    app.router.add_get("/api/export", export_handler)
+    app.router.add_post("/api/weight", weight_ingest_handler)
+    app.router.add_post("/api/records/{record_id}/push", push_record_handler)
+    app.router.add_route("OPTIONS", "/api/{tail:.*}", options_handler)
     app.router.add_get("/ws", websocket_handler)
     app.router.add_static("/static", WEB_DIR, show_index=False)
     app.on_startup.append(_on_startup)
@@ -606,16 +927,6 @@ def parse_args() -> argparse.Namespace:
         help="可选的访问令牌；设置后局域网访问需带 ?token=令牌",
     )
     parser.add_argument(
-        "--no-scale",
-        action="store_true",
-        help="禁用体重秤读取（默认启用）",
-    )
-    parser.add_argument(
-        "--scale-match",
-        default="AFU",
-        help="体重秤的设备名前缀，默认 AFU",
-    )
-    parser.add_argument(
         "--scale-height",
         type=int,
         default=173,
@@ -643,11 +954,16 @@ def parse_args() -> argparse.Namespace:
         default=str(JSON_PATH),
         help="旧 JSON 文件路径（首次运行时迁移）",
     )
+    parser.add_argument(
+        "--config",
+        default=str(CONFIG_PATH),
+        help="外部推送配置文件路径，默认 config.local.json",
+    )
     return parser.parse_args()
 
 
 def main() -> None:
-    """程序入口：启动 Web 服务与蓝牙扫描。"""
+    """程序入口：启动 Web 服务。"""
     args = parse_args()
     logging.basicConfig(
         level=logging.INFO,
@@ -655,18 +971,20 @@ def main() -> None:
         datefmt="%H:%M:%S",
     )
     hub = ScaleHub(
-        scale_enabled=not args.no_scale,
-        scale_match=args.scale_match,
-        scale_height=args.scale_height,
-        scale_age=args.scale_age,
-        scale_sex=args.scale_sex,
+        default_height_cm=args.scale_height,
+        default_age=args.scale_age,
+        default_sex=args.scale_sex,
         db_path=args.db,
         json_path=args.json,
+        config_path=args.config,
     )
     app = build_app(hub, token=args.token)
+    logging.info("数据库：%s", Path(args.db).resolve())
+    logging.info("推送配置：%s", Path(args.config).resolve())
     logging.info("访问地址：")
     for url in _lan_urls(args.port):
         logging.info("  %s", url)
+    logging.info("蓝牙采集由浏览器 Web Bluetooth 完成，请使用 HTTPS 地址打开页面。")
     if args.token:
         logging.info("已启用访问令牌，请在地址后追加 ?token=%s", args.token)
     web.run_app(app, host=args.host, port=args.port)

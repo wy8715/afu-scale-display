@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sqlite3
 import time
 import uuid
@@ -38,6 +39,8 @@ STATE_RECORDS = 120
 SESSION_GAP_MS = 90_000
 # 同一会话内视为同一重量的克数容差
 SAME_WEIGHT_GRAMS = 20
+# PWA 上传记录使用的 UUID 格式
+RECORD_UUID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 
 
 def _normalize_sex(sex: Any) -> str:
@@ -189,7 +192,29 @@ class Database:
 
     # ---------------- 查询 ----------------
 
-    def state(self) -> dict[str, Any]:
+    @staticmethod
+    def _record_from_row(row: sqlite3.Row) -> dict[str, Any]:
+        """把 records 行转换为可序列化字典。
+
+        Args:
+            row: SQLite 行。
+
+        Returns:
+            解析了 JSON 字段的记录字典。
+        """
+        return {
+            **dict(row),
+            "impedances": json.loads(row["impedances"]) if row["impedances"] else [],
+            "profile": json.loads(row["profile"]) if row["profile"] else None,
+            "body": json.loads(row["body"]) if row["body"] else None,
+        }
+
+    def list_users(self) -> list[dict[str, Any]]:
+        """列出全部成员，并附带记录数。
+
+        Returns:
+            成员字典列表。
+        """
         users = [dict(row) for row in self._conn.execute("SELECT * FROM users").fetchall()]
         counts = {
             row["user_id"]: row["total"]
@@ -200,14 +225,45 @@ class Database:
         }
         for user in users:
             user["record_count"] = counts.get(user["id"], 0)
-        records = [
-            {**dict(row), "impedances": json.loads(row["impedances"]) if row["impedances"] else [],
-             "profile": json.loads(row["profile"]) if row["profile"] else None,
-             "body": json.loads(row["body"]) if row["body"] else None}
-            for row in self._conn.execute(
-                "SELECT * FROM records ORDER BY ts DESC LIMIT ?", (STATE_RECORDS,)
-            ).fetchall()
-        ]
+        return users
+
+    def list_records(
+        self,
+        limit: int = 100,
+        user_id: str | None = None,
+        since: int | None = None,
+        until: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """按条件查询测量记录（按时间倒序）。
+
+        Args:
+            limit: 返回条数上限（1–1000）。
+            user_id: 只返回该成员的记录。
+            since: 起始时间戳（毫秒，含）。
+            until: 结束时间戳（毫秒，含）。
+
+        Returns:
+            记录字典列表。
+        """
+        sql = "SELECT * FROM records WHERE 1=1"
+        params: list[Any] = []
+        if user_id:
+            sql += " AND user_id=?"
+            params.append(user_id)
+        if since is not None:
+            sql += " AND ts>=?"
+            params.append(int(since))
+        if until is not None:
+            sql += " AND ts<=?"
+            params.append(int(until))
+        sql += " ORDER BY ts DESC LIMIT ?"
+        params.append(max(1, min(1000, int(limit))))
+        rows = self._conn.execute(sql, params).fetchall()
+        return [self._record_from_row(row) for row in rows]
+
+    def state(self) -> dict[str, Any]:
+        users = self.list_users()
+        records = self.list_records(limit=STATE_RECORDS)
         return {
             "version": self.version,
             "users": users,
@@ -255,14 +311,7 @@ class Database:
         if not record_id:
             return None
         row = self._conn.execute("SELECT * FROM records WHERE id=?", (record_id,)).fetchone()
-        if not row:
-            return None
-        return {
-            **dict(row),
-            "impedances": json.loads(row["impedances"]) if row["impedances"] else [],
-            "profile": json.loads(row["profile"]) if row["profile"] else None,
-            "body": json.loads(row["body"]) if row["body"] else None,
-        }
+        return self._record_from_row(row) if row else None
 
     def active_profile(self) -> dict[str, Any]:
         row = self._conn.execute(
@@ -333,9 +382,33 @@ class Database:
         user = self.get_user(record.get("user_id"))
         impedance = record.get("impedance")
         if user is None:
+            # 未归属：保留测量时生效的资料与估算，供外部应用直接读取
+            profile = record.get("profile")
+            if isinstance(profile, str):
+                try:
+                    profile = json.loads(profile)
+                except json.JSONDecodeError:
+                    profile = None
+            body = None
+            if impedance and profile:
+                try:
+                    body = calculate(
+                        weight_kg=float(record.get("kg") or 0),
+                        impedance_ohm=float(impedance),
+                        height_cm=float(profile["height_cm"]),
+                        age=int(profile["age"]),
+                        is_male=profile.get("sex") == "male",
+                    )
+                except (KeyError, TypeError, ValueError):
+                    body = None
             self._conn.execute(
                 "UPDATE records SET user_name=?, profile=?, body=? WHERE id=?",
-                (None, None, None, record["id"]),
+                (
+                    None,
+                    json.dumps(profile) if profile else None,
+                    json.dumps(body) if body else None,
+                    record["id"],
+                ),
             )
             return
         if not impedance:
@@ -384,6 +457,8 @@ class Database:
             last = {
                 **dict(last),
                 "impedances": json.loads(last["impedances"]) if last["impedances"] else [],
+                "profile": json.loads(last["profile"]) if last["profile"] else None,
+                "body": json.loads(last["body"]) if last["body"] else None,
             }
             same_session = (
                 last.get("session") == event.get("session")
@@ -395,7 +470,10 @@ class Database:
                         """UPDATE records SET impedance=?, impedances=?, ts=? WHERE id=?""",
                         (impedance, json.dumps(event.get("impedances") or []), ts, last["id"]),
                     )
-                    self._recompute_record({**last, "impedance": impedance})
+                    merged = {**last, "impedance": impedance, "impedances": event.get("impedances") or []}
+                    if not merged.get("profile") and event.get("profile"):
+                        merged["profile"] = event["profile"]
+                    self._recompute_record(merged)
                     self._touch()
                     self._conn.commit()
                     return self.get_record(last["id"])
@@ -409,7 +487,9 @@ class Database:
             (record_id, event.get("session"), ts, float(event.get("kg") or 0), grams,
              1, impedance, json.dumps(event.get("impedances") or []),
              event.get("device", ""), event.get("address", ""),
-             None, None, None, None),
+             None, None,
+             json.dumps(event["profile"]) if event.get("profile") else None,
+             json.dumps(event["body"]) if event.get("body") else None),
         )
         self._conn.execute(
             f"DELETE FROM records WHERE id NOT IN (SELECT id FROM records ORDER BY ts DESC LIMIT {MAX_RECORDS})"
@@ -417,6 +497,116 @@ class Database:
         self._touch()
         self._conn.commit()
         return self.get_record(record_id)
+
+    def add_synced_record(
+        self, payload: dict[str, Any]
+    ) -> tuple[dict[str, Any], bool]:
+        """幂等写入 PWA 上传的完整测量记录。
+
+        Args:
+            payload: 包含 uuid、ts、kg、可选 impedance/profile/body 的字典。
+
+        Returns:
+            ``(记录, 是否重复)``；重复时不会再次写入或触发推送。
+
+        Raises:
+            ValueError: 关键字段格式不正确。
+        """
+        record_id = str(payload.get("uuid") or "").strip()
+        if not RECORD_UUID_RE.match(record_id):
+            raise ValueError("uuid 格式不正确")
+        existing = self.get_record(record_id)
+        if existing is not None:
+            return existing, True
+
+        try:
+            ts = int(payload.get("ts") or round(time.time() * 1000))
+            kg = float(payload.get("kg") or 0)
+        except (TypeError, ValueError) as error:
+            raise ValueError("ts/kg 格式不正确") from error
+        if not (0 < kg <= 300):
+            raise ValueError("体重超出范围")
+
+        impedance: float | None = None
+        raw_impedance = payload.get("impedance")
+        if raw_impedance not in (None, "", 0):
+            try:
+                impedance = float(raw_impedance)
+            except (TypeError, ValueError):
+                impedance = None
+            if impedance is not None and not (0 < impedance < 5000):
+                impedance = None
+
+        raw_impedances = payload.get("impedances")
+        impedances = []
+        if isinstance(raw_impedances, list):
+            for value in raw_impedances[:8]:
+                try:
+                    impedances.append(round(float(value), 1))
+                except (TypeError, ValueError):
+                    continue
+        if impedance is None and impedances and impedances[0] > 0:
+            impedance = impedances[0]
+
+        profile = payload.get("profile")
+        if not isinstance(profile, dict):
+            profile = self.active_profile()
+        else:
+            try:
+                profile = {
+                    "height_cm": max(100, min(230, int(profile.get("height_cm")))),
+                    "age": max(5, min(120, int(profile.get("age")))),
+                    "sex": _normalize_sex(profile.get("sex")),
+                }
+            except (TypeError, ValueError):
+                profile = self.active_profile()
+
+        body = payload.get("body")
+        if not isinstance(body, dict) or not body:
+            body = None
+        if body is None and impedance and impedance > 0:
+            try:
+                body = calculate(
+                    weight_kg=kg,
+                    impedance_ohm=impedance,
+                    height_cm=float(profile["height_cm"]),
+                    age=int(profile["age"]),
+                    is_male=profile.get("sex") == "male",
+                )
+            except (KeyError, TypeError, ValueError):
+                body = None
+
+        user_id = payload.get("user_id")
+        user = self.get_user(str(user_id)) if user_id else None
+        grams = int(payload.get("grams") or round(kg * 1000))
+        self._conn.execute(
+            """INSERT INTO records
+               (id,session,ts,kg,grams,stable,impedance,impedances,device,address,
+                user_id,user_name,profile,body)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                record_id,
+                None,
+                ts,
+                kg,
+                grams,
+                1,
+                impedance,
+                json.dumps(impedances),
+                str(payload.get("device") or "")[:64],
+                str(payload.get("address") or "")[:64],
+                user["id"] if user else None,
+                user["name"] if user else None,
+                json.dumps(profile),
+                json.dumps(body) if body else None,
+            ),
+        )
+        self._conn.execute(
+            f"DELETE FROM records WHERE id NOT IN (SELECT id FROM records ORDER BY ts DESC LIMIT {MAX_RECORDS})"
+        )
+        self._touch()
+        self._conn.commit()
+        return self.get_record(record_id), False
 
     def assign(self, record_id: str, user_id: str | None) -> dict[str, Any] | None:
         record = self.get_record(record_id)

@@ -4,8 +4,12 @@ const path = require('path');
 const files = [
   'utils.js',
   'state.js',
+  'local-scale.js',
+  'localdb.js',
+  'local-sync.js',
   'render.js',
   'ws.js',
+  'ble.js',
   'modal.js',
   'three-effects.js',
   'main.js'

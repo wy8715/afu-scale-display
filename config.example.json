@@ -1,0 +1,25 @@
+{
+  "auto_push": false,
+  "intervals": {
+    "enabled": false,
+    "base_url": "https://intervals.icu",
+    "athlete_id": "i123456",
+    "api_key": "把 Intervals.icu 的 API Key 填在这里",
+    "user_name": ""
+  },
+  "sparkyfitness": {
+    "enabled": false,
+    "base_url": "http://sparky.example.com:8080",
+    "verify_ssl": true,
+    "ca_file": "",
+    "api_key": "把 SparkyFitness 的 API Key 填在这里",
+    "user_name": "",
+    "metrics": ["weight", "body_fat", "muscle", "bone", "bmr"],
+    "type_names": {
+      "body_fat": "body fat",
+      "muscle": "muscle",
+      "bone": "bone",
+      "bmr": "bmr"
+    }
+  }
+}

@@ -1,0 +1,23 @@
+[Unit]
+Description=AntAF 蚂蚁阿福体重秤 Web 服务
+Documentation=https://github.com/wy8715/afu-scale-display
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__APP_USER__
+Group=__APP_GROUP__
+WorkingDirectory=__APP_DIR__
+ExecStart="__APP_DIR__/.venv/bin/python" "__APP_DIR__/server.py" --host 0.0.0.0 --port 8765
+Restart=always
+RestartSec=3
+Environment=PYTHONUNBUFFERED=1
+NoNewPrivileges=true
+PrivateTmp=true
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=afu-scale
+
+[Install]
+WantedBy=multi-user.target

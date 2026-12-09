@@ -10,6 +10,8 @@ weight/*.db
 weight/*.db-wal
 weight/*.db-shm
 .env
+config.local.json
+config.*.local.json
 
 # 调试与临时产物
 .tmp/
