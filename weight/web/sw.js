@@ -1,12 +1,13 @@
 // PWA Service Worker：只缓存页面静态资源，不缓存 /api 与 /ws。
 // 业务测量数据由页面写入 IndexedDB（见 localdb.js），与本缓存完全分开。
 
-const CACHE_NAME = "afu-static-v3";
+const CACHE_NAME = "afu-static-v5";
 const STATIC_ASSETS = [
   "/",
   "/static/css/style.css",
   "/static/js/bundle.js",
   "/static/vendor/three.min.js",
+  "/static/vendor/echarts.min.js",
   "/static/charts.html",
   "/manifest.json",
   "/icons/icon-192.png",

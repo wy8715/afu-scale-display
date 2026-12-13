@@ -32,8 +32,8 @@ from weight.scale_protocol import ScaleProtocol
 BASE_DIR = Path(__file__).resolve().parent
 # 前端静态资源目录
 WEB_DIR = BASE_DIR / "weight" / "web"
-# SQLite 数据库默认路径
-DB_PATH = BASE_DIR / "weight" / "antaf.db"
+# SQLite 数据库默认路径（统一存放在项目根 data/ 目录）
+DB_PATH = BASE_DIR / "data" / "antaf.db"
 # 旧 JSON 文件路径（首次运行时迁移）
 JSON_PATH = BASE_DIR / "weight" / "weight_store.json"
 # 外部推送配置（含 API Key，已在 .gitignore 中忽略）

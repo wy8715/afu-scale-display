@@ -496,6 +496,24 @@ function sparkRow({ label, unit, decimals, tone, series, delta, cutoff, now, day
   </div>`;
 }
 
+// Catmull-Rom 转三次贝塞尔，让抽屉里的迷你趋势线更柔和
+function smoothPath(coords) {
+  if (!coords.length) return "";
+  let path = `M${coords[0][0].toFixed(1)},${coords[0][1].toFixed(1)}`;
+  for (let index = 0; index < coords.length - 1; index += 1) {
+    const p0 = coords[index - 1] || coords[index];
+    const p1 = coords[index];
+    const p2 = coords[index + 1];
+    const p3 = coords[index + 2] || p2;
+    const c1x = p1[0] + (p2[0] - p0[0]) / 6;
+    const c1y = p1[1] + (p2[1] - p0[1]) / 6;
+    const c2x = p2[0] - (p3[0] - p1[0]) / 6;
+    const c2y = p2[1] - (p3[1] - p1[1]) / 6;
+    path += ` C${c1x.toFixed(1)},${c1y.toFixed(1)} ${c2x.toFixed(1)},${c2y.toFixed(1)} ${p2[0].toFixed(1)},${p2[1].toFixed(1)}`;
+  }
+  return path;
+}
+
 function sparkSvg(series, cutoff, now) {
   const values = series.map((point) => point.value);
   const min = Math.min(...values);
@@ -506,9 +524,7 @@ function sparkSvg(series, cutoff, now) {
   const xOf = (ts) => padX + ((ts - cutoff) / Math.max(1, now - cutoff)) * (TREND_W - padX * 2);
   const yOf = (value) => padY + (1 - (value - min) / span) * (TREND_H - padY * 2);
   const coords = series.map((point) => [xOf(point.ts), yOf(point.value)]);
-  const line = coords
-    .map(([x, y], index) => `${index ? "L" : "M"}${x.toFixed(1)},${y.toFixed(1)}`)
-    .join(" ");
+  const line = smoothPath(coords);
   const first = coords[0];
   const last = coords[coords.length - 1];
   const area = `${line} L${last[0].toFixed(1)},${TREND_H - 1} L${first[0].toFixed(1)},${TREND_H - 1} Z`;

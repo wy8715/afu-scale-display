@@ -50,7 +50,7 @@ Service Worker：只缓存 /、bundle.js、style.css、charts.html 等静态资�
 - **多成员档案**：先测量、后归属；姓名、身高、年龄、性别、标识色；资料变更后自动重算该成员名下记录；
 - **自动归属建议**：按各成员最近体重推荐最接近的人，一键归属或放弃本次；
 - **大屏仪表盘**：BMI、体脂率、肌肉量、水分率环绕展示；抽屉展开全部指标、7/30 天迷你趋势与记录；
-- **独立图表页**：从数据库读取历史，按成员 / 指标（体重、体脂、肌肉、水分、BMI）/ 范围（7/30/90 天、全部）绘制 SVG 趋势图，30 秒自动刷新；
+- **独立图表页**：ECharts 绘制体重、体脂率、肌肉量、水分率、BMI 趋势，平滑曲线 + 渐变填充 + hover 提示 + 正常范围底色 + 异常点标记；按成员 / 范围（7/30/90 天、全部）筛选，30 秒自动刷新；后端离线时自动回退到本机 IndexedDB 记录；
 - **PWA 安装**：manifest + Service Worker + 192/512 图标，Windows / Android Chrome、Edge 可安装为独立窗口应用；
 - **离线可用**：页面静态资源由 Service Worker 缓存，后端离线时仍可打开；称重记录写入 IndexedDB，标为 pending，联网后自动同步并改为 synced；
 - **离线记录面板**：抽屉中展示待同步 / 已同步记录，支持手动「立即同步」；PWA 打开、每 30 秒、网络恢复时自动尝试；
@@ -249,7 +249,7 @@ curl -X POST 'https://scale.example.com/api/weight' \
 
 | 层级     | 技术                                          | 内容                                                                   |
 | ------ | ------------------------------------------- | -------------------------------------------------------------------- |
-| 页面静态资源 | Service Worker Cache（`afu-static-v3`）       | `/`、`bundle.js`、`style.css`、`three.min.js`、`charts.html`、manifest、图标 |
+| 页面静态资源 | Service Worker Cache（`afu-static-v5`）       | `/`、`bundle.js`、`style.css`、`three.min.js`、`echarts.min.js`、`charts.html`、manifest、图标 |
 | 业务测量记录 | IndexedDB（`afu-scale-pwa` → `measurements`） | 完整体成分、`uuid`、`status`（pending / synced）                              |
 | 服务端记录  | SQLite                                      | `weight/antaf.db`                                                    |
 
@@ -269,15 +269,17 @@ curl -X POST 'https://scale.example.com/api/weight' \
 
 ### Service Worker 更新
 
-修改 `index.html`、CSS 或 bundle 后，请提升 [sw.js](weight/web/sw.js) 里的 `CACHE_NAME`（例如 `v3` → `v4`），否则已安装的 PWA 可能继续使用旧缓存。
+修改 `index.html`、CSS 或 bundle 后，请提升 [sw.js](weight/web/sw.js) 里的 `CACHE_NAME`（例如 `v5` → `v6`），否则已安装的 PWA 可能继续使用旧缓存。
 
 ## 趋势图表
 
 打开 `https://scale.example.com/static/charts.html`，或在大屏抽屉的「趋势」右侧点击「完整图表」。
 
-- 数据来源：`/api/records`（SQLite）；
+- 数据来源：`/api/records`（SQLite）；后端不可达时回退到本机 IndexedDB，页面标注「后端离线」；
 - 指标：体重、体脂率、肌肉量、水分率、BMI；
 - 范围：近 7 / 30 / 90 天、全部；
+- 曲线使用 ECharts：`smooth` 平滑、渐变面积填充、hover 十字轴提示；绿色阴影 + 上下边界浅绿虚线表示参考正常范围（体重按 BMI 18.5–24 折算，体脂 / 水分区分性别），线末端标注边界值，超出范围的点显示为橙色；范围随指标 / 性别 / 时间范围自动切换，深色主题使用更亮的绿色；
+- 切换指标或范围时带过渡动画，坐标轴为浅色虚线，适配深色 / 浅色主题；
 - 可按成员筛选，显示最新值、较上次、最低、最高；
 - 图表下方是**测量记录完整列表**（不受上方时间范围影响），右侧的 `ICU` / `Sparky` 按钮可直接把该条记录上传到对应平台；未配置的目标不会显示按钮。
 - 每 30 秒自动刷新，也可手动刷新。
@@ -343,6 +345,27 @@ cp config.example.json config.local.json
 - **`verify_ssl` / `ca_file`**：自建服务使用内网自签证书（例如 Caddy 的 `tls internal`）时，Python 默认会报 `CERTIFICATE_VERIFY_FAILED`。可设 `"verify_ssl": false` 跳过校验（仅限可信内网），或用 `"ca_file": "/path/root.crt"` 指定根证书；`verify_ssl` 默认 `true`；
 - **`base_url`（Intervals）**：一般无需修改；如需测试或走代理，可指向兼容的自建地址。
 
+### 密钥放在环境变量
+
+密钥不会硬编码在代码里，也不会写进仓库。除 `config.local.json` 外，支持用环境变量覆盖敏感项（环境变量优先）：
+
+| 环境变量 | 覆盖字段 |
+| --- | --- |
+| `AFU_SPARKY_API_KEY` | `sparkyfitness.api_key` |
+| `AFU_SPARKY_BASE_URL` | `sparkyfitness.base_url` |
+| `AFU_SPARKY_VERIFY_SSL` | `sparkyfitness.verify_ssl`（`0` / `false` / `no` 为关闭） |
+| `AFU_INTERVALS_API_KEY` | `intervals.api_key` |
+| `AFU_INTERVALS_ATHLETE_ID` | `intervals.athlete_id` |
+| `AFU_INTERVALS_BASE_URL` | `intervals.base_url` |
+
+systemd 部署时可写入 `/etc/afu-scale.env`（权限 `600`），并在 unit 中引用：
+
+```ini
+EnvironmentFile=-/etc/afu-scale.env
+```
+
+`enabled`、`metrics`、`type_names` 等非敏感项仍放在 `config.local.json`。
+
 推送在后台异步执行，失败只写日志，不影响测量入库。推送结果可在服务日志中查看：
 
 ```
@@ -355,7 +378,9 @@ cp config.example.json config.local.json
 ### 隐私
 
 - `config.local.json`、`.env`、SQLite 数据库及 WAL 文件均在 `.gitignore` 中；
+- 密钥可通过环境变量提供（见上表），不必写入任何文件；`/etc/afu-scale.env` 建议 `chmod 600`；
 - 仓库只包含 `config.example.json` 占位符，不含任何真实密钥；
+- 同步接口 `POST /api/weight` 会校验 `uuid`、`ts`、`kg` 的格式与范围，并按 `uuid` 幂等去重；如需访问控制，可启动时加 `--token`；
 - 提交前可用 `git status` 确认没有把本地配置加入版本库；
 - 若密钥曾误提交，请立即在对应平台撤销并重新生成。
 

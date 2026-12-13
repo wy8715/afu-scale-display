@@ -61,6 +61,8 @@ class Database:
         self._path = Path(db_path)
         self._json_path = Path(json_path) if json_path else None
         self.version = 0
+        # 确保父目录存在（data/ 等运行时目录），避免首次启动打不开库
+        self._path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(self._path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")

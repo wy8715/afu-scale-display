@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import ssl
 from datetime import datetime
 from pathlib import Path
@@ -36,25 +37,74 @@ SPARKY_METRICS: dict[str, tuple[str, int]] = {
 }
 DEFAULT_SPARKY_METRICS = list(SPARKY_METRICS)
 
+# 敏感项优先从环境变量读取，避免把密钥写进配置文件或代码
+ENV_KEYS: dict[str, dict[str, str]] = {
+    "intervals": {
+        "api_key": "AFU_INTERVALS_API_KEY",
+        "athlete_id": "AFU_INTERVALS_ATHLETE_ID",
+        "base_url": "AFU_INTERVALS_BASE_URL",
+    },
+    "sparkyfitness": {
+        "api_key": "AFU_SPARKY_API_KEY",
+        "base_url": "AFU_SPARKY_BASE_URL",
+        "verify_ssl": "AFU_SPARKY_VERIFY_SSL",
+    },
+}
 
-def load_config(path: str | Path) -> dict[str, Any]:
-    """读取推送配置文件。
+
+def _env_bool(value: str) -> bool:
+    """把环境变量字符串解析为布尔值。
 
     Args:
-        path: 配置文件路径。
+        value: 环境变量值。
 
     Returns:
-        配置字典；文件不存在或格式错误时返回空字典。
+        除 0 / false / no / off 外均为 True。
+    """
+    return value.strip().lower() not in ("", "0", "false", "no", "off")
+
+
+def _apply_env(config: dict[str, Any]) -> dict[str, Any]:
+    """用环境变量覆盖配置中的敏感项。
+
+    Args:
+        config: 从配置文件读取的配置。
+
+    Returns:
+        覆盖后的配置（原地修改并返回）。
+    """
+    for target, mapping in ENV_KEYS.items():
+        section = config.get(target)
+        if not isinstance(section, dict):
+            section = {}
+            config[target] = section
+        for key, env_name in mapping.items():
+            raw = os.environ.get(env_name)
+            if raw is None or raw == "":
+                continue
+            section[key] = _env_bool(raw) if key == "verify_ssl" else raw
+    return config
+
+
+def load_config(path: str | Path) -> dict[str, Any]:
+    """读取推送配置文件，并应用环境变量覆盖。
+
+    Args:
+        path: 配置文件路径；不存在时仅使用环境变量。
+
+    Returns:
+        配置字典。
     """
     config_path = Path(path)
-    if not config_path.exists():
-        return {}
-    try:
-        data = json.loads(config_path.read_text("utf-8"))
-    except (OSError, json.JSONDecodeError):
-        logging.exception("读取推送配置失败：%s", config_path)
-        return {}
-    return data if isinstance(data, dict) else {}
+    data: dict[str, Any] = {}
+    if config_path.exists():
+        try:
+            parsed = json.loads(config_path.read_text("utf-8"))
+            if isinstance(parsed, dict):
+                data = parsed
+        except (OSError, json.JSONDecodeError):
+            logging.exception("读取推送配置失败：%s", config_path)
+    return _apply_env(data)
 
 
 def _number(value: Any) -> float | None:

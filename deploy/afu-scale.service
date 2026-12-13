@@ -9,9 +9,10 @@ Type=simple
 User=__APP_USER__
 Group=__APP_GROUP__
 WorkingDirectory=__APP_DIR__
-ExecStart="__APP_DIR__/.venv/bin/python" "__APP_DIR__/server.py" --host 0.0.0.0 --port 8765
+ExecStart="__APP_DIR__/.venv/bin/python" "__APP_DIR__/server.py" --host 0.0.0.0 --port 8765 --db data/antaf.db
 Restart=always
 RestartSec=3
+EnvironmentFile=-/etc/afu-scale.env
 Environment=PYTHONUNBUFFERED=1
 NoNewPrivileges=true
 PrivateTmp=true

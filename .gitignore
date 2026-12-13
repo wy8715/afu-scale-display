@@ -9,6 +9,8 @@ weight/weight_store.json.tmp
 weight/*.db
 weight/*.db-wal
 weight/*.db-shm
+# 运行时数据库（SQLite 主存储迁移后位置）
+data/
 .env
 config.local.json
 config.*.local.json

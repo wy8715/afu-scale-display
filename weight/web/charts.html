@@ -57,7 +57,8 @@
   .stat .v { font-size: clamp(20px, 2.6vw, 28px); font-weight: 650; letter-spacing: -0.02em; }
   .stat .v small { font-size: 13px; font-weight: 500; color: var(--muted); margin-left: 4px; }
   .chart-card { background: var(--panel); border: 1px solid var(--line); border-radius: 20px; padding: 16px; box-shadow: var(--shadow); margin-bottom: 18px; }
-  .chart-card svg { width: 100%; height: auto; display: block; }
+  #chart { width: 100%; height: clamp(300px, 46vh, 460px); }
+  .chart-note { margin: 8px 4px 0; color: var(--muted); font-size: 12px; }
   .empty { color: var(--muted); text-align: center; padding: 60px 16px; }
   .table-card { background: var(--panel); border: 1px solid var(--line); border-radius: 20px; padding: 0 16px 8px; box-shadow: var(--shadow); overflow: hidden; }
   .table-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 16px 0 12px; }
@@ -94,7 +95,7 @@
 <header>
   <div class="title">
     <h1>测量趋势</h1>
-    <span class="sub">数据来自本地 SQLite · 自动刷新</span>
+    <span class="sub" id="subNote">数据来自本地 SQLite · 自动刷新</span>
   </div>
   <a class="back" href="/">← 返回仪表盘</a>
 </header>
@@ -124,7 +125,10 @@
 </div>
 
 <section class="stats" id="stats"></section>
-<section class="chart-card"><div id="chart"></div></section>
+<section class="chart-card">
+  <div id="chart"></div>
+  <p class="chart-note" id="chartNote"></p>
+</section>
 <section class="table-card">
   <div class="table-head">
     <div>
@@ -143,6 +147,7 @@
 <footer id="foot"></footer>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
+<script src="/static/vendor/echarts.min.js"></script>
 <script>
 const METRICS = {
   weight: { label: "体重", unit: "kg", dec: 2, pick: (r) => r.kg },
@@ -160,13 +165,11 @@ let allRecords = [];
 let users = [];
 let enabledTargets = [];
 let toastTimer = null;
+let chart = null;
+let isOffline = false;
 
 function fmtTime(ts) {
   return new Date(ts).toLocaleString("zh-CN", { hour12: false });
-}
-function fmtDay(ts) {
-  const d = new Date(ts);
-  return `${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 function esc(text) {
   return String(text == null ? "" : text).replace(/[&<>"']/g, (c) => ({
@@ -182,20 +185,35 @@ function colorOf(r) {
 }
 
 async function load() {
-  const [recRes, userRes, statusRes] = await Promise.all([
-    fetch("/api/records?limit=1000", { cache: "no-store" }),
-    fetch("/api/users", { cache: "no-store" }),
-    fetch("/api/status", { cache: "no-store" }),
-  ]);
-  const recData = await recRes.json();
-  const userData = await userRes.json();
-  const statusData = await statusRes.json().catch(() => ({}));
-  allRecords = Array.isArray(recData.records) ? recData.records : [];
-  users = Array.isArray(userData.users) ? userData.users : [];
-  enabledTargets = Array.isArray(statusData.integrations) ? statusData.integrations : [];
-  $("uploadHint").textContent = enabledTargets.length
-    ? "可在右侧直接上传单条记录"
-    : "未配置上传目标（config.local.json）";
+  try {
+    const [recRes, userRes, statusRes] = await Promise.all([
+      fetch("/api/records?limit=1000", { cache: "no-store" }),
+      fetch("/api/users", { cache: "no-store" }),
+      fetch("/api/status", { cache: "no-store" }),
+    ]);
+    if (!recRes.ok) throw new Error(`HTTP ${recRes.status}`);
+    const recData = await recRes.json();
+    const userData = await userRes.json();
+    const statusData = await statusRes.json().catch(() => ({}));
+    allRecords = Array.isArray(recData.records) ? recData.records : [];
+    users = Array.isArray(userData.users) ? userData.users : [];
+    enabledTargets = Array.isArray(statusData.integrations) ? statusData.integrations : [];
+    isOffline = false;
+  } catch (error) {
+    // 后端离线时回退到本机 IndexedDB，保证 PWA 离线也能看趋势
+    allRecords = (await loadLocalRecords()).map(localToRecord);
+    users = [];
+    enabledTargets = [];
+    isOffline = true;
+  }
+  $("subNote").textContent = isOffline
+    ? "后端离线 · 显示本机 IndexedDB 记录"
+    : "数据来自本地 SQLite · 自动刷新";
+  $("uploadHint").textContent = isOffline
+    ? "后端离线，恢复连接后可上传"
+    : enabledTargets.length
+      ? "可在右侧直接上传单条记录"
+      : "未配置上传目标（config.local.json）";
   const select = $("member");
   const current = select.value;
   select.innerHTML = '<option value="">全部</option>' + users
@@ -203,6 +221,61 @@ async function load() {
     .join("");
   if ([...select.options].some((o) => o.value === current)) select.value = current;
   render();
+}
+
+// 读取本机 IndexedDB（afu-scale-pwa → measurements），仅在 API 不可达时使用
+async function loadLocalRecords() {
+  try {
+    // 先确认数据库已存在，避免在首次打开图表页时创建空库，影响主页面建表
+    if (indexedDB.databases) {
+      const list = await indexedDB.databases();
+      if (!list.some((item) => item.name === "afu-scale-pwa")) return [];
+    }
+  } catch (error) {
+    /* 忽略探测失败，继续尝试打开 */
+  }
+  return new Promise((resolve) => {
+    let request;
+    try {
+      request = indexedDB.open("afu-scale-pwa", 1);
+    } catch (error) {
+      resolve([]);
+      return;
+    }
+    // 数据库不存在时中止升级，避免创建缺少 object store 的空库
+    request.onupgradeneeded = () => {
+      try {
+        request.transaction.abort();
+      } catch (error) {
+        /* 忽略 */
+      }
+      resolve([]);
+    };
+    request.onerror = () => resolve([]);
+    request.onsuccess = () => {
+      const db = request.result;
+      if (!db.objectStoreNames.contains("measurements")) {
+        resolve([]);
+        return;
+      }
+      const all = db.transaction("measurements", "readonly").objectStore("measurements").getAll();
+      all.onerror = () => resolve([]);
+      all.onsuccess = () => resolve(Array.isArray(all.result) ? all.result : []);
+    };
+  });
+}
+
+function localToRecord(item) {
+  return {
+    id: item.uuid,
+    ts: item.ts,
+    kg: item.kg,
+    body: item.body || {},
+    profile: item.profile || {},
+    user_id: null,
+    user_name: "本机",
+    local: true,
+  };
 }
 
 function filtered() {
@@ -244,59 +317,200 @@ function drawStats(points, metric) {
     <div class="stat"><div class="k">记录数</div><div class="v">${points.length}</div></div>`;
 }
 
+function cssVar(name) {
+  return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+}
+
+function hexToRgba(color, alpha) {
+  const match = /^#([0-9a-f]{6})$/i.exec(color);
+  if (!match) return `rgba(0, 102, 204, ${alpha})`;
+  const value = parseInt(match[1], 16);
+  return `rgba(${(value >> 16) & 255}, ${(value >> 8) & 255}, ${value & 255}, ${alpha})`;
+}
+
+// 各指标参考正常范围：体重按 BMI 18.5–24 折算，体脂 / 水分按性别区分
+function normalRange(metricKey, points) {
+  const profile = (points[points.length - 1]?.record || {}).profile || {};
+  const sex = profile.sex === "female" ? "female" : "male";
+  const height = (Number(profile.height_cm) || 170) / 100;
+  if (metricKey === "bmi") return [18.5, 24];
+  if (metricKey === "body_fat") return sex === "female" ? [20, 28] : [10, 20];
+  if (metricKey === "water") return sex === "female" ? [45, 60] : [50, 65];
+  if (metricKey === "weight") return [18.5 * height * height, 24 * height * height];
+  return null;
+}
+
 function drawChart(points, metric) {
   const box = $("chart");
+  const note = $("chartNote");
   if (!points.length) {
+    if (chart) {
+      chart.dispose();
+      chart = null;
+    }
     box.innerHTML = '<p class="empty">所选范围内暂无数据</p>';
+    note.textContent = "";
     return;
   }
-  const W = 960, H = 360, padL = 58, padR = 24, padT = 24, padB = 42;
-  const iw = W - padL - padR, ih = H - padT - padB;
-  const values = points.map((p) => p.value);
-  let min = Math.min(...values), max = Math.max(...values);
-  if (min === max) { min -= 1; max += 1; }
-  const span = max - min;
-  min -= span * 0.12; max += span * 0.12;
-  const t0 = points[0].record.ts;
-  const t1 = points[points.length - 1].record.ts;
-  const x = (ts) => padL + (t1 === t0 ? iw / 2 : ((ts - t0) / (t1 - t0)) * iw);
-  const y = (v) => padT + ih - ((v - min) / (max - min)) * ih;
-
-  const grid = [];
-  for (let i = 0; i <= 4; i += 1) {
-    const gy = padT + (ih / 4) * i;
-    const val = max - ((max - min) / 4) * i;
-    grid.push(`<line x1="${padL}" y1="${gy}" x2="${W - padR}" y2="${gy}" stroke="var(--line)" stroke-dasharray="3 5"/>`);
-    grid.push(`<text x="${padL - 10}" y="${gy + 4}" text-anchor="end" font-size="12" fill="var(--muted)">${val.toFixed(metric.dec)}</text>`);
+  if (!chart) {
+    box.innerHTML = "";
+    chart = echarts.init(box);
   }
 
-  const xTicks = Math.min(5, points.length);
-  const xt = [];
-  for (let i = 0; i < xTicks; i += 1) {
-    const idx = xTicks === 1 ? 0 : Math.round((points.length - 1) * (i / (xTicks - 1)));
-    const ts = points[idx].record.ts;
-    xt.push(`<text x="${x(ts)}" y="${H - 14}" text-anchor="middle" font-size="12" fill="var(--muted)">${fmtDay(ts)}</text>`);
+  const accent = cssVar("--accent") || "#0066cc";
+  const muted = cssVar("--muted") || "#6e6e73";
+  const line = cssVar("--line") || "rgba(0, 0, 0, 0.1)";
+  const bg = cssVar("--bg") || "#f5f5f7";
+  const range = normalRange($("metric").value, points);
+  const unit = metric.unit || "";
+  const spanDays = (points[points.length - 1].record.ts - points[0].record.ts) / 86400000;
+
+  // 正常范围配色：深色主题用更亮的绿色，线宽 / 透明度保持克制，不抢主曲线
+  const dark = !!(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+  const rangeLine = dark ? "rgba(110, 226, 168, 0.5)" : "rgba(47, 158, 99, 0.5)";
+  const rangeLabel = dark ? "rgba(150, 236, 194, 0.92)" : "rgba(47, 158, 99, 0.88)";
+  const rangeFill = dark ? "rgba(110, 226, 168, 0.1)" : "rgba(47, 158, 99, 0.08)";
+
+  const data = points.map((point) => {
+    const state = range
+      ? point.value > range[1]
+        ? "偏高"
+        : point.value < range[0]
+          ? "偏低"
+          : ""
+      : "";
+    const abnormal = state !== "";    return {
+      value: [point.record.ts, Number(point.value.toFixed(metric.dec))],
+      symbolSize: abnormal ? 9 : 6,
+      itemStyle: {
+        color: abnormal ? "#e05a3a" : accent,
+        borderColor: bg,
+        borderWidth: 2,
+      },
+      meta: {
+        ts: point.record.ts,
+        member: memberName(point.record),
+        value: point.value,
+        state,
+      },
+    };
+  });
+
+  // 让 Y 轴始终包含正常范围，避免范围线 / 底色被裁掉
+  const values = points.map((point) => point.value);
+  let low = Math.min(...values);
+  let high = Math.max(...values);
+  if (range) {
+    low = Math.min(low, range[0]);
+    high = Math.max(high, range[1]);
   }
+  const pad = (high - low || Math.abs(high) * 0.02 || 1) * 0.08;
 
-  const line = points.map((p, i) => `${i ? "L" : "M"}${x(p.record.ts).toFixed(1)},${y(p.value).toFixed(1)}`).join(" ");
-  const area = `${line} L${x(t1).toFixed(1)},${padT + ih} L${x(t0).toFixed(1)},${padT + ih} Z`;
-  const dots = points.map((p) => {
-    const cx = x(p.record.ts).toFixed(1), cy = y(p.value).toFixed(1);
-    return `<circle cx="${cx}" cy="${cy}" r="3.5" fill="${colorOf(p.record)}" stroke="var(--panel)" stroke-width="1.5">
-      <title>${esc(fmtTime(p.record.ts))} · ${esc(memberName(p.record))} · ${p.value.toFixed(metric.dec)}${metric.unit}</title>
-    </circle>`;
-  }).join("");
-
-  box.innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${metric.label}趋势图">
-    <defs><linearGradient id="areaFill" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="var(--accent)" stop-opacity="0.28"/>
-      <stop offset="100%" stop-color="var(--accent)" stop-opacity="0"/>
-    </linearGradient></defs>
-    ${grid.join("")}
-    <path d="${area}" fill="url(#areaFill)"/>
-    <path d="${line}" fill="none" stroke="var(--accent)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
-    ${dots}${xt.join("")}
-  </svg>`;
+  chart.setOption({
+    animationDuration: 600,
+    animationDurationUpdate: 480,
+    animationEasing: "cubicOut",
+    animationEasingUpdate: "cubicOut",
+    grid: { left: 8, right: 52, top: 26, bottom: 8, containLabel: true },
+    tooltip: {
+      trigger: "axis",
+      backgroundColor: "rgba(0, 0, 0, 0.78)",
+      borderWidth: 0,
+      padding: [8, 12],
+      textStyle: { color: "#fff", fontSize: 13 },
+      axisPointer: { type: "line", lineStyle: { color: accent, width: 1, type: "dashed" } },
+      formatter: (params) => {
+        const item = Array.isArray(params) ? params[0] : params;
+        const meta = item?.data?.meta;
+        if (!meta) return "";
+        const state = meta.state ? ` · ${meta.state}` : "";
+        return `${fmtTime(meta.ts)}<br/>${esc(meta.member)} · ${meta.value.toFixed(metric.dec)}${unit}${state}`;
+      },
+    },
+    xAxis: {
+      type: "time",
+      axisLine: { lineStyle: { color: line } },
+      axisTick: { show: false },
+      axisLabel: {
+        color: muted,
+        fontSize: 12,
+        formatter: (value) => {
+          const date = new Date(value);
+          const month = String(date.getMonth() + 1).padStart(2, "0");
+          const day = String(date.getDate()).padStart(2, "0");
+          return spanDays > 365 ? `${String(date.getFullYear()).slice(2)}-${month}` : `${month}-${day}`;
+        },
+      },
+      splitLine: { show: false },
+    },
+    yAxis: {
+      type: "value",
+      min: low - pad,
+      max: high + pad,
+      axisLine: { show: false },
+      axisTick: { show: false },
+      axisLabel: {
+        color: muted,
+        fontSize: 12,
+        formatter: (value) => Number(value).toFixed(metric.dec),
+      },
+      splitLine: { lineStyle: { color: line, type: "dashed" } },
+    },
+    series: [
+      {
+        name: metric.label,
+        type: "line",
+        smooth: true,
+        smoothMonotone: "x",
+        showSymbol: true,
+        symbol: "circle",
+        lineStyle: { width: 2.5, color: accent, cap: "round" },
+        itemStyle: { color: accent },
+        areaStyle: {
+          color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
+            { offset: 0, color: hexToRgba(accent, 0.28) },
+            { offset: 1, color: hexToRgba(accent, 0) },
+          ]),
+        },
+        markArea: range
+          ? {
+              silent: true,
+              itemStyle: { color: rangeFill },
+              label: {
+                show: true,
+                position: "insideTopLeft",
+                color: rangeLabel,
+                fontSize: 11,
+                formatter: "正常参考范围",
+              },
+              data: [[{ yAxis: range[0] }, { yAxis: range[1] }]],
+            }
+          : { silent: true, data: [] },
+        markLine: range
+          ? {
+              silent: true,
+              symbol: "none",
+              lineStyle: { type: "dashed", color: rangeLine, width: 1 },
+              label: {
+                show: true,
+                position: "end",
+                color: rangeLabel,
+                fontSize: 10,
+                distance: 4,
+              },
+              data: [
+                { yAxis: range[0], label: { formatter: `${range[0].toFixed(metric.dec)}${unit}` } },
+                { yAxis: range[1], label: { formatter: `${range[1].toFixed(metric.dec)}${unit}` } },
+              ],
+            }
+          : { silent: true, data: [] },
+        data,
+      },
+    ],
+  });
+  note.textContent = range
+    ? "绿色阴影与虚线为参考正常范围，橙点为超出范围的测量值。"
+    : "该指标暂无统一参考范围，仅展示趋势。";
 }
 
 function drawTable() {
@@ -374,6 +588,12 @@ $("metric").addEventListener("change", render);
 $("member").addEventListener("change", render);
 $("range").addEventListener("change", render);
 $("refresh").addEventListener("click", load);
+window.addEventListener("resize", () => {
+  if (chart) chart.resize();
+});
+// 系统深色 / 浅色切换时重绘，保证范围线与底色配色协调
+const themeQuery = window.matchMedia("(prefers-color-scheme: dark)");
+if (themeQuery.addEventListener) themeQuery.addEventListener("change", () => render());
 load();
 setInterval(load, 30000);
 </script>
