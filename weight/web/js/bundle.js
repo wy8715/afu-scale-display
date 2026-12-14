@@ -664,7 +664,6 @@ class LocalScaleSession {
 const LOCAL_DB_NAME = "afu-scale-pwa";
 const LOCAL_DB_VERSION = 1;
 const LOCAL_DB_STORE = "measurements";
-const LOCAL_DB_MAX_RECORDS = 500;
 
 let localDbPromise = null;
 
@@ -697,16 +696,6 @@ async function localPutRecord(record) {
     const tx = db.transaction(LOCAL_DB_STORE, "readwrite");
     const store = tx.objectStore(LOCAL_DB_STORE);
     store.put(record);
-    const allRequest = store.getAll();
-    allRequest.onsuccess = () => {
-      const rows = allRequest.result || [];
-      if (rows.length > LOCAL_DB_MAX_RECORDS) {
-        rows
-          .sort((a, b) => Number(b.ts || 0) - Number(a.ts || 0))
-          .slice(LOCAL_DB_MAX_RECORDS)
-          .forEach((row) => store.delete(row.uuid));
-      }
-    };
     tx.oncomplete = () => resolve(record);
     tx.onerror = () => reject(tx.error || new Error("IndexedDB 写入失败"));
   });

@@ -31,8 +31,6 @@ PALETTE = (
     "#22d3ee",
 )
 
-# 保留的最大记录条数
-MAX_RECORDS = 200
 # 下发给页面的记录条数
 STATE_RECORDS = 120
 # 同一称重会话的合并时间窗口（毫秒）
@@ -493,9 +491,6 @@ class Database:
              json.dumps(event["profile"]) if event.get("profile") else None,
              json.dumps(event["body"]) if event.get("body") else None),
         )
-        self._conn.execute(
-            f"DELETE FROM records WHERE id NOT IN (SELECT id FROM records ORDER BY ts DESC LIMIT {MAX_RECORDS})"
-        )
         self._touch()
         self._conn.commit()
         return self.get_record(record_id)
@@ -602,9 +597,6 @@ class Database:
                 json.dumps(profile),
                 json.dumps(body) if body else None,
             ),
-        )
-        self._conn.execute(
-            f"DELETE FROM records WHERE id NOT IN (SELECT id FROM records ORDER BY ts DESC LIMIT {MAX_RECORDS})"
         )
         self._touch()
         self._conn.commit()

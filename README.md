@@ -171,11 +171,11 @@ sudo systemctl disable --now afu-scale   # 取消开机自启
 
 - **表结构**：`users`（成员档案）、`records`（测量记录）、`meta`（版本与体成分精度标记）；
 - **records 字段**：`id`、`ts`（毫秒）、`kg`、`impedance`、`impedances`（JSON）、`user_id`、`user_name`、`profile`（JSON）、`body`（JSON，全部体成分）；
-- **保留条数**：最多 200 条（`weight/db.py` 的 `MAX_RECORDS`），超出后自动删除最旧记录；
+- **保留条数**：不限制，永久保留全部测量记录（后端与浏览器 IndexedDB 均不再自动清理旧数据）；
 - **备份**（服务运行时也可安全执行）：
 
 ```bash
-sqlite3 /path/to/afu-scale-display/weight/antaf.db \
+sqlite3 /path/to/afu-scale-display/data/antaf.db \
   ".backup '/path/to/antaf-backup-$(date +%F).db'"
 ```
 
